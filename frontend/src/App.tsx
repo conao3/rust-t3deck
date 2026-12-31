@@ -21,6 +21,23 @@ import { ActionButton, FOCUS, IconButton } from "./ui.tsx"
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
+/** Delays showing jump numbers so quick shortcuts like Ctrl+C do not flash the sidebar. */
+const SLOT_HINT_DELAY_MS = 200
+
+function useShownModifiers(held: string): string {
+  const isHeld = held !== ""
+  const [ready, setReady] = useState(false)
+  useEffect(() => {
+    if (!isHeld) return undefined
+    const timer = setTimeout(() => setReady(true), SLOT_HINT_DELAY_MS)
+    return () => {
+      clearTimeout(timer)
+      setReady(false)
+    }
+  }, [isHeld])
+  return isHeld && ready ? held : ""
+}
+
 function Status({ state }: { state: DeckState | null }) {
   const connection = state?.connection ?? { status: "CONNECTING" as const, message: null }
   const color = { LIVE: "bg-leaf", CONNECTING: "bg-tier", ERROR: "bg-alert" }[connection.status]
@@ -62,6 +79,9 @@ export function App() {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null)
   const [captured, setCaptured] = useState<string | null>(null)
   const [pending, setPending] = useState<string[]>([])
+  const [pendingTier, setPendingTier] = useState<number | null>(null)
+  const [localModifiers, setLocalModifiers] = useState("")
+  const [frameModifiers, setFrameModifiers] = useState("")
   const [frameUrl, setFrameUrl] = useState<string | null>(null)
   const [dialog, setDialog] = useState<"tree" | "settings" | null>(null)
   const [isHidden, setIsHidden] = useState(false)
@@ -102,10 +122,12 @@ export function App() {
       setPending((notations) =>
         next.awaiting === "IDLE" ? [] : [...(stage.awaiting === "IDLE" ? [] : notations), notation],
       )
+      setPendingTier(next.awaiting === "SLOT" ? next.tier : null)
       show(pressed.state)
       if (pressed.openThread) openThread(pressed.openEnvironmentId, pressed.openThread)
     } catch (error) {
       setPending([])
+      setPendingTier(null)
       setFailure(errorText(error))
     }
   })
@@ -157,7 +179,11 @@ export function App() {
   }, [authenticated, autoPair, canPair])
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (dialog) return
+    if (dialog) {
+      setLocalModifiers(interceptor.clearModifiers())
+      return
+    }
+    setLocalModifiers(interceptor.trackKey(event))
     const taken = interceptor.handle(event)
     if (!taken) return
     event.preventDefault()
@@ -165,11 +191,16 @@ export function App() {
     if (taken.key) enqueue(taken.stage, taken.key)
   })
 
+  const onKeyUp = useEffectEvent((event: KeyboardEvent) => {
+    setLocalModifiers(dialog ? interceptor.clearModifiers() : interceptor.trackKey(event))
+  })
+
   const onMessage = useEffectEvent((event: MessageEvent<unknown>) => {
     if (event.source !== frame.current?.contentWindow || event.origin !== state?.proxyOrigin) return
     const message = parseBridgeMessage(event.data)
     switch (message?.type) {
       case "t3deck:ready":
+        setFrameModifiers("")
         configureFrame()
         break
       case "t3deck:location":
@@ -180,8 +211,12 @@ export function App() {
         if (dialog === "settings") for (const test of testers.current) test(message.key)
         else if (!dialog) enqueue(message.stage, message.key)
         break
+      case "t3deck:modifiers":
+        setFrameModifiers(message.modifiers)
+        break
       case "t3deck:prefix-cancel":
         setPending([])
+        setPendingTier(null)
         break
       case "t3deck:session":
         setAuthenticated(message.authenticated)
@@ -203,18 +238,32 @@ export function App() {
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => onKeyDown(event)
+    const keyup = (event: KeyboardEvent) => onKeyUp(event)
     const message = (event: MessageEvent<unknown>) => onMessage(event)
+    const clear = () => setLocalModifiers(interceptor.clearModifiers())
     // The other page starts its own prefix sequence.
-    const blur = () => interceptor.reset() && setPending([])
+    const blur = () => {
+      clear()
+      if (interceptor.reset()) {
+        setPending([])
+        setPendingTier(null)
+      }
+    }
     window.addEventListener("keydown", keydown, { capture: true })
+    window.addEventListener("keyup", keyup, { capture: true })
+    window.addEventListener("paste", clear, { capture: true })
     window.addEventListener("message", message)
     window.addEventListener("blur", blur)
     return () => {
       window.removeEventListener("keydown", keydown, { capture: true })
+      window.removeEventListener("keyup", keyup, { capture: true })
+      window.removeEventListener("paste", clear, { capture: true })
       window.removeEventListener("message", message)
       window.removeEventListener("blur", blur)
     }
   }, [interceptor])
+
+  const shownModifiers = useShownModifiers(dialog ? "" : localModifiers || frameModifiers)
 
   const listen = useCallback((listener: KeyListener) => {
     testers.current.add(listener)
@@ -293,6 +342,8 @@ export function App() {
           <Columns
             state={state}
             openThread={threadOf(state, pathname)}
+            heldModifiers={shownModifiers}
+            pendingTier={dialog ? null : pendingTier}
             onSelect={(tier, id) => apply(api.selectItem(tier, id))}
             onOpen={({ environmentId, id }) => {
               openThread(environmentId, id)

@@ -5,6 +5,7 @@ import type { KeyInput, KeyStage } from "./interceptor.js"
 export type BridgeMessage =
   | { type: "t3deck:ready" }
   | { type: "t3deck:key"; stage: KeyStage; key: KeyInput }
+  | { type: "t3deck:modifiers"; modifiers: string }
   | { type: "t3deck:prefix-cancel" }
   | { type: "t3deck:location"; pathname: string }
   | { type: "t3deck:session"; authenticated: boolean }
@@ -62,6 +63,11 @@ export function parseBridgeMessage(data: unknown): BridgeMessage | null {
       const key = parseKey(data["key"])
       return stage && key ? { type: "t3deck:key", stage, key } : null
     }
+    case "t3deck:modifiers":
+      return typeof data["modifiers"] === "string" &&
+        /^(?:C-)?(?:M-)?(?:S-)?(?:s-)?$/.test(data["modifiers"])
+        ? { type: "t3deck:modifiers", modifiers: data["modifiers"] }
+        : null
     case "t3deck:location":
       return typeof data["pathname"] === "string"
         ? { type: "t3deck:location", pathname: data["pathname"] }

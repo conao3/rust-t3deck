@@ -11,12 +11,12 @@ import type { ReactNode } from "react"
 import { Button, Menu, MenuItem, MenuTrigger, Popover } from "react-aria-components"
 import type { DeckState, GroupColumn, Indicator, Thread } from "./api.ts"
 import { hostAliases } from "./deck.ts"
-import { hint, placed } from "./groups.ts"
+import { hint, placed, showSlots } from "./groups.ts"
 import { IconButton } from "./ui.tsx"
 
 const INDICATORS: Record<Indicator, { label: string; className: string }> = {
   INPUT: { label: "Needs input", className: "bg-tier" },
-  WORKING: { label: "Working", className: "bg-leaf animate-pulse motion-reduce:animate-none" },
+  WORKING: { label: "Working", className: "bg-leaf" },
   FAILED: { label: "Failed", className: "bg-alert" },
   DONE: { label: "Done", className: "bg-text" },
   IDLE: { label: "Idle", className: "border border-muted/60" },
@@ -24,14 +24,6 @@ const INDICATORS: Record<Indicator, { label: string; className: string }> = {
 
 const ROW =
   "flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-tier"
-
-function Badge({ slot, className }: { slot: number; className: string }) {
-  return (
-    <span className={`w-4 shrink-0 text-center font-mono text-[11px] ${className}`}>
-      {slot <= 9 ? slot : ""}
-    </span>
-  )
-}
 
 function ColumnHeader(props: {
   title: string
@@ -66,6 +58,7 @@ function GroupIcon({ isManual }: { isManual: boolean }) {
 function Groups(props: {
   column: GroupColumn
   hint: string | null
+  showSlots: boolean
   isActive: boolean
   isRail: boolean
   manual: ReadonlySet<string>
@@ -123,15 +116,24 @@ function Groups(props: {
               {isRail ? (
                 <span
                   className={`w-4 shrink-0 truncate text-center font-mono text-[11px] ${
-                    isSelected ? "font-bold text-tier" : "text-muted"
+                    props.showSlots && slot <= 9
+                      ? "font-semibold text-tier"
+                      : isSelected
+                        ? "font-bold text-tier"
+                        : "text-muted"
                   }`}
                 >
-                  {slot <= 9 ? slot : group.title.slice(0, 1)}
+                  {props.showSlots && slot <= 9 ? slot : group.title.slice(0, 1)}
                 </span>
               ) : (
                 <>
-                  <Badge slot={slot} className="text-tier" />
-                  <GroupIcon isManual={props.manual.has(group.id)} />
+                  <span className="flex size-4 shrink-0 items-center justify-center">
+                    {props.showSlots && slot <= 9 ? (
+                      <span className="font-mono text-[11px] font-semibold text-tier">{slot}</span>
+                    ) : (
+                      <GroupIcon isManual={props.manual.has(group.id)} />
+                    )}
+                  </span>
                   <span className="min-w-0 flex-1 truncate">{group.title}</span>
                   <span className="text-[11px] text-muted tabular-nums">{group.count}</span>
                 </>
@@ -208,6 +210,7 @@ function Threads(props: {
   aliases: ReadonlyMap<string, string> | null
   title: string
   hint: string | null
+  showSlots: boolean
   isActive: boolean
   openThread: OpenThread | null
   targets: Target[]
@@ -221,6 +224,7 @@ function Threads(props: {
       </ColumnHeader>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {props.threads.map((thread, index) => {
+          const slot = index + 1
           const isOpen =
             thread.id === props.openThread?.id &&
             thread.environmentId === props.openThread.environmentId
@@ -238,12 +242,17 @@ function Threads(props: {
                 onClick={() => props.onOpen(thread)}
                 className={ROW}
               >
-                <Badge slot={index + 1} className="text-leaf" />
-                <span
-                  role="img"
-                  aria-label={INDICATORS[thread.indicator].label}
-                  className={`size-2 shrink-0 rounded-full ${INDICATORS[thread.indicator].className}`}
-                />
+                <span className="flex size-4 shrink-0 items-center justify-center">
+                  {props.showSlots && slot <= 9 ? (
+                    <span className="font-mono text-[11px] font-semibold text-leaf">{slot}</span>
+                  ) : (
+                    <span
+                      role="img"
+                      aria-label={INDICATORS[thread.indicator].label}
+                      className={`size-2 shrink-0 rounded-full ${INDICATORS[thread.indicator].className}`}
+                    />
+                  )}
+                </span>
                 <span className="min-w-0 flex-1 truncate">{thread.title}</span>
                 {props.aliases && (
                   <span
@@ -277,6 +286,8 @@ function Threads(props: {
 export function Columns(props: {
   state: DeckState
   openThread: OpenThread | null
+  heldModifiers: string
+  pendingTier: number | null
   onSelect: (tier: number, id: string) => void
   onOpen: (thread: Thread) => void
   onMove: (threadId: string, groupId: string | null) => void
@@ -298,6 +309,7 @@ export function Columns(props: {
             key={column.tier}
             column={column}
             hint={hint(keybindings, column.tier)}
+            showSlots={showSlots(keybindings, column.tier, props.heldModifiers, props.pendingTier)}
             isActive={state.focus === column.tier}
             isRail={shrinks !== preferences.toggledTiers.includes(column.tier)}
             manual={new Set(manual.map(({ group }) => group.id))}
@@ -311,6 +323,7 @@ export function Columns(props: {
         aliases={state.hosts.length > 1 ? hostAliases(state.hosts) : null}
         title={selected ?? "Threads"}
         hint={hint(keybindings, 0)}
+        showSlots={showSlots(keybindings, 0, props.heldModifiers, props.pendingTier)}
         isActive={state.focus > state.columns.length}
         openThread={props.openThread}
         targets={manual.map(({ group, titles }) => ({ id: group.id, label: titles.join(" / ") }))}

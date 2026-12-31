@@ -33,9 +33,16 @@ type KeyEventLike = Pick<
   | "getModifierState"
 >
 
+type ModifierEventLike = Pick<
+  KeyboardEvent,
+  "type" | "key" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey" | "getModifierState"
+>
+
 export type Interceptor = {
   configure(config: InterceptorConfig): void
   reset(): boolean
+  trackKey(event: ModifierEventLike): string
+  clearModifiers(): string
   handle(event: KeyEventLike): { stage: KeyStage; key: KeyInput } | { key?: undefined } | null
 }
 

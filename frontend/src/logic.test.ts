@@ -1,7 +1,16 @@
 import { describe, expect, test, vi } from "vite-plus/test"
 import { api, requestPairing, type Group, type Keybindings, type Thread } from "./api.ts"
 import { CONNECTIONS_PATH, hostAliases, threadOf, threadPath } from "./deck.ts"
-import { addGroup, hint, newGroup, placed, removeGroup, shiftGroup, updateGroup } from "./groups.ts"
+import {
+  addGroup,
+  hint,
+  newGroup,
+  placed,
+  removeGroup,
+  shiftGroup,
+  showSlots,
+  updateGroup,
+} from "./groups.ts"
 import { createInterceptor } from "./interceptor.js"
 import vectors from "./key-vectors.json"
 import { parseBridgeMessage } from "./protocol.ts"
@@ -19,6 +28,16 @@ const event = (code: string, key: string, modifiers = "", fields: Fields = {}) =
   repeat: fields.repeat ?? false,
   isComposing: fields.isComposing ?? false,
   getModifierState: (name: string) => name === "AltGraph" && fields.altGraph === true,
+})
+
+const modifierEvent = (
+  type: "keydown" | "keyup",
+  key: string,
+  modifiers = "",
+  altGraph = false,
+) => ({
+  type,
+  ...event("", key, modifiers, { altGraph }),
 })
 
 test("every request carries the token of the page", async () => {
@@ -142,6 +161,22 @@ describe("interceptor", () => {
     expect(intercept().interceptor.handle(composing)).toBeNull()
     expect(intercept(true).interceptor.handle(event("KeyQ", "q"))).toHaveProperty("key.key", "q")
   })
+
+  test("tracks held shortcut modifiers across keydown, keyup and reset", () => {
+    const interceptor = createInterceptor()
+    expect(interceptor.trackKey(modifierEvent("keydown", "Control"))).toBe("C-")
+    expect(interceptor.trackKey(modifierEvent("keydown", "Alt", "C-"))).toBe("C-M-")
+    expect(interceptor.trackKey(modifierEvent("keydown", "1", "C-M-"))).toBe("C-M-")
+    expect(interceptor.trackKey(modifierEvent("keyup", "Alt", "C-"))).toBe("C-")
+    expect(interceptor.trackKey(modifierEvent("keyup", "Control"))).toBe("")
+    // A stray modifier flag on a non-modifier key does not turn hints on.
+    expect(interceptor.trackKey(modifierEvent("keydown", "v", "s-"))).toBe("")
+    // AltGraph clears held modifiers instead of activating Ctrl+Alt.
+    expect(interceptor.trackKey(modifierEvent("keydown", "Control"))).toBe("C-")
+    expect(interceptor.trackKey(modifierEvent("keydown", "AltGraph", "C-M-", true))).toBe("")
+    expect(interceptor.trackKey(modifierEvent("keydown", "Super"))).toBe("s-")
+    expect(interceptor.clearModifiers()).toBe("")
+  })
 })
 
 const group = (id: string, groups: Group[] = []): Group => ({
@@ -206,6 +241,44 @@ describe("hint", () => {
       "C-",
     ])
     expect(hint({ ...keybindings, prefix: "" }, 2)).toBeNull()
+  })
+
+  test("shows slot numbers only for matching held modifiers or pending prefix tier", () => {
+    const bindings: Keybindings = {
+      ...keybindings,
+      tiers: ["M-", "M-C-", ""],
+      leaf: "C-",
+    }
+    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "", null))).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ])
+    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "C-", null))).toEqual([
+      true,
+      false,
+      false,
+      false,
+    ])
+    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "M-", null))).toEqual([
+      false,
+      true,
+      false,
+      false,
+    ])
+    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "C-M-", null))).toEqual([
+      false,
+      false,
+      true,
+      false,
+    ])
+    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "", 3))).toEqual([
+      false,
+      false,
+      false,
+      true,
+    ])
   })
 })
 
@@ -279,6 +352,8 @@ describe("parseBridgeMessage", () => {
     { type: "t3deck:ready" },
     { type: "t3deck:prefix-cancel" },
     { type: "t3deck:key", stage, key: { ...key, altGraph: false } },
+    { type: "t3deck:modifiers", modifiers: "" },
+    { type: "t3deck:modifiers", modifiers: "C-M-" },
     { type: "t3deck:location", pathname: "/a" },
     { type: "t3deck:session", authenticated: false },
     { type: "t3deck:hosts-sync", hosts: [] },
@@ -303,6 +378,8 @@ describe("parseBridgeMessage", () => {
     { type: "t3deck:key", key },
     { type: "t3deck:key", stage: { awaiting: "SLOT", tier: 10 }, key },
     { type: "t3deck:key", stage, key: { code: 1, key: "x" } },
+    { type: "t3deck:modifiers", modifiers: "M-C-" },
+    { type: "t3deck:modifiers", modifiers: 1 },
     { type: "t3deck:hosts-sync" },
     { type: "t3deck:hosts-sync", hosts: [{ environmentId: "", label: "A", enabled: true }] },
     {

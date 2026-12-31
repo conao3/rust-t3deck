@@ -85,3 +85,23 @@ export function hint(keybindings: Keybindings, tier: number): string | null {
   if (direct) return direct
   return keybindings.prefix ? `${keybindings.prefix} ${tier}` : null
 }
+
+const MODIFIER_ORDER = ["C-", "M-", "S-", "s-"] as const
+
+function canonicalModifiers(notation: string): string {
+  const parts = new Set(notation.match(/[CMSs]-/g) ?? [])
+  return MODIFIER_ORDER.filter((part) => parts.has(part)).join("")
+}
+
+/** Whether a column should display its `1..9` slot numbers right now. Tier 0 is the thread column. */
+export function showSlots(
+  keybindings: Keybindings,
+  tier: number,
+  heldModifiers: string,
+  pendingTier: number | null,
+): boolean {
+  if (pendingTier === tier) return true
+  if (!heldModifiers) return false
+  const binding = tier === 0 ? keybindings.leaf : (keybindings.tiers[tier - 1] ?? "")
+  return binding !== "" && canonicalModifiers(binding) === heldModifiers
+}

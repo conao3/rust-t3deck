@@ -23,6 +23,28 @@ const characterOf = ({ code, key }) => {
 const modifiersOf = ({ ctrlKey, altKey, shiftKey, metaKey }) =>
   (ctrlKey ? "C-" : "") + (altKey ? "M-" : "") + (shiftKey ? "S-" : "") + (metaKey ? "s-" : "")
 
+const heldNotation = ({ ctrl, alt, shift, meta }) =>
+  (ctrl ? "C-" : "") + (alt ? "M-" : "") + (shift ? "S-" : "") + (meta ? "s-" : "")
+
+const modifierField = (key) => {
+  switch (key) {
+    case "Control":
+      return "ctrl"
+    case "Alt":
+    case "Option":
+      return "alt"
+    case "Shift":
+      return "shift"
+    case "Meta":
+    case "OS":
+    case "Command":
+    case "Super":
+      return "meta"
+    default:
+      return null
+  }
+}
+
 /**
  * Decides which keys leave the page. The bridge inside T3 Code and the deck page run this same code.
  * What a taken key does is decided by the Lean core in `src/keys.rs`, and `key-vectors.json` checks
@@ -31,6 +53,7 @@ const modifiersOf = ({ ctrlKey, altKey, shiftKey, metaKey }) =>
 export function createInterceptor() {
   let config = { shortcuts: [], prefix: null, columnNav: [], captureMode: false }
   let stage = IDLE
+  let held = { ctrl: false, alt: false, shift: false, meta: false }
 
   /** The stage after a key that the deck takes, or null for a key of the page. */
   const next = (event, altGraph) => {
@@ -65,6 +88,30 @@ export function createInterceptor() {
       const pending = stage !== IDLE
       stage = IDLE
       return pending
+    },
+
+    /** Updates held shortcut modifiers from a keydown or keyup event. */
+    trackKey(event) {
+      const altGraph = !isMac && (event.key === "AltGraph" || event.getModifierState("AltGraph"))
+      if (altGraph) {
+        held = { ctrl: false, alt: false, shift: false, meta: false }
+        return ""
+      }
+      const field = modifierField(event.key)
+      const down = event.type === "keydown"
+      held = {
+        ctrl: field === "ctrl" ? down : held.ctrl && event.ctrlKey,
+        alt: field === "alt" ? down : held.alt && event.altKey,
+        shift: field === "shift" ? down : held.shift && event.shiftKey,
+        meta: field === "meta" ? down : held.meta && event.metaKey,
+      }
+      return heldNotation(held)
+    },
+
+    /** Clears held shortcut modifiers, e.g. on blur or paste. */
+    clearModifiers() {
+      held = { ctrl: false, alt: false, shift: false, meta: false }
+      return ""
     },
 
     /**

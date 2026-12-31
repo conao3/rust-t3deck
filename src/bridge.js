@@ -32,9 +32,17 @@
   // T3 Code opens its database and its sockets after this script, so it meets the hooks.
   const observer = createHostObserver(window, post);
 
+  let reportedModifiers = "";
+  const reportModifiers = (next) => {
+    if (next === reportedModifiers) return;
+    reportedModifiers = next;
+    post({ type: "t3deck:modifiers", modifiers: next });
+  };
+
   window.addEventListener(
     "keydown",
     (event) => {
+      reportModifiers(interceptor.trackKey(event));
       const taken = interceptor.handle(event);
       if (!taken) return;
       event.preventDefault();
@@ -43,8 +51,23 @@
     },
     { capture: true },
   );
+  window.addEventListener(
+    "keyup",
+    (event) => {
+      reportModifiers(interceptor.trackKey(event));
+    },
+    { capture: true },
+  );
+  window.addEventListener(
+    "paste",
+    () => {
+      reportModifiers(interceptor.clearModifiers());
+    },
+    { capture: true },
+  );
   // Focus can also move into a preview inside T3 Code, whose keys never arrive here.
   window.addEventListener("blur", () => {
+    reportModifiers(interceptor.clearModifiers());
     if (interceptor.reset()) post({ type: "t3deck:prefix-cancel" });
   });
 
