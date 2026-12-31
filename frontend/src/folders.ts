@@ -2,7 +2,7 @@ import type { Folder, Keybindings } from "./api.ts"
 
 /** Root is one of the levels, so folders nest up to seven deep. */
 export const MAX_LEVELS = 8
-export const MIN_LEVELS = 2
+export const MIN_LEVELS = 1
 
 /** A folder with the ids and names from Root down to it. */
 export type Placed = { folder: Folder; ids: string[]; titles: string[] }
@@ -40,6 +40,12 @@ export function hint(keybindings: Keybindings, level: number): string | null {
   const direct = keybindings.levels[level - 1]
   if (direct) return direct
   return keybindings.prefix ? `${keybindings.prefix} ${level}` : null
+}
+
+/** Asks before a deletion that settles threads. */
+export function deletionQuestion(title: string, count: number): string {
+  if (count === 0) return `Delete "${title}"?`
+  return `Delete "${title}" and settle ${count} ${count === 1 ? "thread" : "threads"}?`
 }
 
 const MODIFIER_ORDER = ["C-", "M-", "S-", "s-"] as const

@@ -1,10 +1,10 @@
 import { describe, expect, test, vi } from "vite-plus/test"
 import { api, requestPairing, type Folder, type Keybindings, type Thread } from "./api.ts"
 import { CONNECTIONS_PATH, hostAliases, threadOf, threadPath } from "./deck.ts"
-import { canDrop, hint, placed, showSlots } from "./folders.ts"
+import { canDrop, deletionQuestion, hint, placed, showSlots } from "./folders.ts"
 import { createInterceptor } from "./interceptor.js"
 import vectors from "./key-vectors.json"
-import { parseBridgeMessage } from "./protocol.ts"
+import { parseBridgeMessage, settleProblem } from "./protocol.ts"
 
 type Fields = { altGraph?: boolean; repeat?: boolean; isComposing?: boolean }
 
@@ -229,6 +229,20 @@ describe("folders", () => {
   })
 })
 
+test("a deletion names what it settles", () => {
+  expect([0, 1, 12].map((count) => deletionQuestion("Work", count))).toEqual([
+    'Delete "Work"?',
+    'Delete "Work" and settle 1 thread?',
+    'Delete "Work" and settle 12 threads?',
+  ])
+  const failed = ["Offline", "Refused", "Offline"].map((reason, index) => ({
+    threadId: String(index),
+    reason,
+  }))
+  expect(settleProblem(failed)).toBe("3 threads were not settled: Offline; Refused.")
+  expect(settleProblem(failed.slice(1, 2))).toBe("1 thread was not settled: Refused.")
+})
+
 describe("hint", () => {
   const keybindings: Keybindings = {
     os: "LINUX",
@@ -348,6 +362,12 @@ describe("parseBridgeMessage", () => {
       ],
     },
     { type: "t3deck:host-stream", environmentId: "a", itemsJson: ["{}"] },
+    { type: "t3deck:settle-result", succeeded: [], failed: [] },
+    {
+      type: "t3deck:settle-result",
+      succeeded: ["a"],
+      failed: [{ threadId: "b", reason: "Host is not connected" }],
+    },
   ])("accepts $type", (message) => {
     expect(parseBridgeMessage(message)).toEqual(message)
   })
@@ -372,6 +392,9 @@ describe("parseBridgeMessage", () => {
     { type: "t3deck:hosts-sync", hosts: [{ environmentId: "a", label: "A", enabled: true }] },
     { type: "t3deck:host-stream", environmentId: "a", itemsJson: [{}] },
     { type: "t3deck:host-stream", itemsJson: [] },
+    { type: "t3deck:settle-result", succeeded: [] },
+    { type: "t3deck:settle-result", succeeded: [1], failed: [] },
+    { type: "t3deck:settle-result", succeeded: [], failed: [{ threadId: "b" }] },
   ])("rejects %o", (data) => {
     expect(parseBridgeMessage(data)).toBeNull()
   })

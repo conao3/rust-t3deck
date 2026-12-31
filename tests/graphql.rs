@@ -119,10 +119,17 @@ fn columns(state: &Value) -> Value {
 #[tokio::test]
 async fn folders_are_managed_directly() {
     let page = Page::open().await;
-    let empty = json!([[2, "Root", true, [], []], [1, "Level 1", false, [], []],]);
+    let empty = json!([
+        [2, "Level 2", true, ["Inbox"], []],
+        [1, "Inbox", true, [], []],
+    ]);
     assert_eq!(columns(&page.state().await), empty);
     let hosts = json!({"hosts": [host("alpha", &[thread("t1", 1), thread("t2", 2)])]});
     page.run("SyncRemoteHosts", hosts).await;
+    let state = page.state().await;
+    assert_eq!(texts(&state["columns"][1], "threads", "id"), ["t2", "t1"]);
+    assert_eq!(state["focus"], 1);
+    let inbox = state["columns"][0]["selectedFolderId"].clone();
 
     let run = async |name: &str, field: &str, variables: Value| {
         page.run(name, variables).await[field].take()
@@ -130,7 +137,7 @@ async fn folders_are_managed_directly() {
     let work = json!({"parentId": null, "title": " Work "});
     let state = run("CreateFolder", "createFolder", work).await;
     let expected = json!([
-        [2, "Root", true, ["Work"], ["t2", "t1"]],
+        [2, "Level 2", true, ["Inbox", "Work"], []],
         [1, "Work", true, [], []],
     ]);
     assert_eq!(columns(&state), expected);
@@ -141,15 +148,20 @@ async fn folders_are_managed_directly() {
     let file = json!({"threadId": "t1", "targetFolderId": work});
     let state = run("MoveThread", "moveThread", file).await;
     assert_eq!(state["columns"][1]["threads"][0]["folderId"], work);
-    let item = &state["columns"][0]["folders"][0];
+    let item = &state["columns"][0]["folders"][1];
     assert_eq!(
-        json!([item["itemCount"], item["folderCount"], item["threadCount"]]),
-        json!([1, 0, 1])
+        json!([
+            item["itemCount"],
+            item["folderCount"],
+            item["threadCount"],
+            item["subtreeUnsettledCount"]
+        ]),
+        json!([1, 0, 1, 1])
     );
     let front = json!({"parentId": work, "title": "Front"});
     let state = run("CreateFolder", "createFolder", front).await;
     let expected = json!([
-        [2, "Root", true, ["Work"], ["t2"]],
+        [2, "Level 2", true, ["Inbox", "Work"], []],
         [1, "Work", true, ["Front"], ["t1"]],
     ]);
     assert_eq!(columns(&state), expected);
@@ -165,13 +177,13 @@ async fn folders_are_managed_directly() {
     .await;
     assert_eq!(
         texts(&state["columns"][0], "folders", "title"),
-        ["Work", "Frontend"]
+        ["Inbox", "Work", "Frontend"]
     );
     let up = json!({"id": front, "direction": -1});
     let state = run("ReorderFolder", "reorderFolder", up).await;
     assert_eq!(
         texts(&state["columns"][0], "folders", "title"),
-        ["Frontend", "Work"]
+        ["Inbox", "Frontend", "Work"]
     );
     run(
         "MoveFolder",
@@ -210,12 +222,35 @@ async fn folders_are_managed_directly() {
     }
     assert_eq!(page.stored(), stored);
 
-    let state = run("DeleteFolder", "deleteFolder", json!({"id": work})).await;
+    // The first folder has no special rules.
+    let rename = json!({"id": inbox, "title": "Later"});
+    let state = run("RenameFolder", "renameFolder", rename).await;
+    let later = &state["columns"][0]["folders"][0];
     assert_eq!(
-        columns(&state)[0],
-        json!([2, "Root", true, ["Frontend"], ["t2", "t1"]])
+        json!([later["title"], later["threadCount"]]),
+        json!(["Later", 1])
     );
-    assert!(!page.stored().contains("t1"));
+    let up = json!({"threadId": "t2", "targetFolderId": null});
+    let state = run("MoveThread", "moveThread", up).await;
+    assert_eq!(texts(&state["columns"][0], "threads", "id"), ["t2"]);
+
+    let deleted = run("DeleteFolder", "deleteFolder", json!({"id": work})).await;
+    let expected = json!([
+        [2, "Level 2", true, ["Later"], ["t2"]],
+        [1, "Level 1", false, [], []]
+    ]);
+    assert_eq!(columns(&deleted["state"]), expected);
+    assert_eq!(
+        deleted["settleThreads"],
+        json!([{"threadId": "t1", "environmentId": "alpha", "primary": false}])
+    );
+    assert!(!page.stored().contains("t1") && !page.stored().contains("Frontend"));
+    let deleted = run("DeleteFolder", "deleteFolder", json!({"id": inbox})).await;
+    assert_eq!(deleted["settleThreads"], json!([]));
+    assert_eq!(deleted["state"]["columns"][0]["threads"][0]["id"], "t2");
+    let kept = json!({"threadIds": ["t1", "unknown"]});
+    let state = run("ClearSettling", "clearSettling", kept).await;
+    assert_eq!(texts(&state["columns"][0], "threads", "id"), ["t2", "t1"]);
 }
 
 #[tokio::test]
@@ -223,6 +258,8 @@ async fn keys_and_clicks_select() {
     let page = Page::open().await;
     let hosts = json!({"hosts": [host("alpha", &[thread("t1", 1)])]});
     page.run("SyncRemoteHosts", hosts).await;
+    let up = json!({"threadId": "t1", "targetFolderId": null});
+    page.run("MoveThread", up).await;
     let created = page.run("CreateFolder", json!({"parentId": null, "title": "A"}));
     let first = created.await["createFolder"]["columns"][0]["selectedFolderId"].clone();
     page.run("CreateFolder", json!({"parentId": null, "title": "B"}))
@@ -235,14 +272,14 @@ async fn keys_and_clicks_select() {
         page.run("PressKey", variables).await["pressKey"].take()
     };
     let before = page.state().await;
-    let pressed = press(&stage, key("Digit1", "M")).await;
-    assert_eq!(pressed["resolution"]["notation"], "M-1");
+    let pressed = press(&stage, key("Digit2", "M")).await;
+    assert_eq!(pressed["resolution"]["notation"], "M-2");
     assert_eq!(selected(&pressed["state"]), first);
     assert!(pressed["state"]["revision"].as_u64() > before["revision"].as_u64());
     for (pressed_key, awaiting, opened) in [
         (key("KeyX", "C"), "LEVEL", Value::Null),
         (key("Digit2", ""), "SLOT", Value::Null),
-        (key("Digit3", ""), "IDLE", "t1".into()),
+        (key("Digit4", ""), "IDLE", "t1".into()),
     ] {
         let pressed = press(&stage, pressed_key).await;
         stage = pressed["resolution"]["stage"].clone();
@@ -265,18 +302,14 @@ async fn keys_and_clicks_select() {
 #[tokio::test]
 async fn settings_are_checked_and_stored() {
     let page = Page::open().await;
-    for title in ["A", "B", "C"] {
-        let columns = page.state().await["columns"].take();
-        // Each folder goes into the one before it.
-        let parent = columns
-            .as_array()
-            .unwrap()
-            .iter()
-            .rev()
-            .find_map(|column| column["selectedFolderId"].as_str());
-        page.run("CreateFolder", json!({"parentId": parent, "title": title}))
-            .await;
+    // `B` in `A`, beside the folder of the first start.
+    let mut parent = Value::Null;
+    for (title, index) in [("A", 0), ("B", 1)] {
+        let create = json!({"parentId": parent, "title": title});
+        let state = page.run("CreateFolder", create).await["createFolder"].take();
+        parent = state["columns"][index]["selectedFolderId"].clone();
     }
+    let before = page.state().await["config"]["folders"].take();
     let preferences = |levels: u32| {
         json!({"preferences": {
             "levels": levels, "showSettled": true, "compactRails": true,
@@ -289,16 +322,24 @@ async fn settings_are_checked_and_stored() {
     assert_eq!(kept["showSettled"], true);
     assert_eq!(saved["columns"].as_array().unwrap().len(), 3);
     assert_eq!(saved["shortcuts"]["digits"], json!(["C-", "M-", "C-M-"]));
-    let folders = saved["config"]["folders"].clone();
-    assert_eq!(folders[0]["folders"][0]["title"], "B");
-    // Fewer levels hide folders, and nothing is lost.
-    let saved = page.run("SavePreferences", preferences(2)).await["savePreferences"].take();
-    assert_eq!(saved["columns"].as_array().unwrap().len(), 2);
-    assert_eq!(saved["config"]["folders"], folders);
+    let folders = &saved["config"]["folders"];
+    assert_eq!(folders.as_array().unwrap().len(), 1);
+    assert_eq!(
+        json!([folders[0]["title"], folders[0]["folders"]]),
+        json!(["Inbox", before])
+    );
+    assert_eq!(before[1]["folders"][0]["title"], "B");
+    // The level goes again, and the next one stays stored, because two folders are in Root.
+    for levels in [2, 1] {
+        let saved =
+            page.run("SavePreferences", preferences(levels)).await["savePreferences"].take();
+        assert_eq!(saved["columns"].as_array().unwrap().len(), levels as usize);
+        assert_eq!(saved["config"]["folders"], before);
+    }
     let refused = page.request("SavePreferences", preferences(9));
     let refused: Value = refused.send().await.unwrap().json().await.unwrap();
     let message = refused["errors"][0]["message"].as_str().unwrap();
-    assert!(message.contains("from 2 to 8 levels"), "{message}");
+    assert!(message.contains("from 1 to 8 levels"), "{message}");
 
     let again = app::start(options(&page.home)).await.unwrap();
     let state: Value = page
@@ -363,12 +404,12 @@ async fn remote_hosts_come_from_the_page() {
             {"environmentId": "beta", "label": "beta.lan", "primary": false, "threadCount": 1},
         ])
     );
-    let root = &state["columns"][0];
-    assert_eq!(texts(root, "threads", "environmentId"), ["beta", "alpha"]);
-    assert_eq!(root["threads"][0]["host"], "beta.lan");
+    let inbox = &state["columns"][1];
+    assert_eq!(texts(inbox, "threads", "environmentId"), ["beta", "alpha"]);
+    assert_eq!(inbox["threads"][0]["host"], "beta.lan");
 
     let stage = json!({"awaiting": "IDLE", "level": 0});
-    let press = json!({"stage": stage, "key": key("Digit2", "M"), "openThread": null});
+    let press = json!({"stage": stage, "key": key("Digit2", "C"), "openThread": null});
     let pressed = page.run("PressKey", press).await["pressKey"].take();
     assert_eq!(pressed["openThread"], "alpha");
     assert_eq!(pressed["openEnvironmentId"], "alpha");

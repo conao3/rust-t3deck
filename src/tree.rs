@@ -3,9 +3,9 @@
 use crate::number;
 use crate::shell::{Indicator, ThreadRow};
 use async_graphql::SimpleObject;
-use model::{Cursor, Filer, Item, Move, Problem};
+use model::{Cursor, Filer, Item, Move, Problem, Tree};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 leanfran::lean! {
     /// The verified folders. The page and the settings use the same nested form.
@@ -19,6 +19,15 @@ leanfran::lean! {
       title : String
       threads : List String
       folders : List Folder
+      deriving Repr
+
+    /-- What the settings store. A thread that is not in it is unfiled. -/
+    structure Tree where
+      /-- The threads that the user put directly in Root. -/
+      threads : List String
+      folders : List Folder
+      /-- The folder that shows the unfiled threads. Without one, Root does. -/
+      defaultFolder : Option String
       deriving Repr
 
     /-- The number of levels that the sidebar can show. The first one is Root, so folders nest at most
@@ -85,7 +94,7 @@ leanfran::lean! {
       | first :: rest => if rest.contains first then some first else repeated rest
 
     /-- Why the folders cannot be stored. -/
-    def problem (folders : List Folder) : Option Problem :=
+    def folderProblem (folders : List Folder) : Option Problem :=
       if (ids folders).contains "" then some .missingId
       else
         match repeated (ids folders) with
@@ -99,7 +108,7 @@ leanfran::lean! {
             | none => if maxLevels ≤ height folders then some .tooDeep else none
 
     def checked (folders : List Folder) : Except Problem (List Folder) :=
-      match problem folders with
+      match folderProblem folders with
       | some problem => .error problem
       | none => .ok folders
 
@@ -157,24 +166,6 @@ leanfran::lean! {
       | some problem => .error problem
       | none => checked (retitle id title folders)
 
-    /-- The threads of the folder `id`, when it is one of these. -/
-    def direct (id : String) : List Folder → List String
-      | [] => []
-      | ⟨other, _, threads, _⟩ :: rest => if other = id then threads ++ direct id rest else direct id rest
-
-    /-- Puts what a folder holds in its place. -/
-    def dissolve (id : String) : List Folder → List Folder
-      | [] => []
-      | ⟨other, title, threads, folders⟩ :: rest =>
-        if other = id then folders ++ dissolve id rest
-        else ⟨other, title, threads ++ direct id folders, dissolve id folders⟩ :: dissolve id rest
-
-    /-- Deletes a folder. Its folders and threads go to the directory above. -/
-    def deleteFolder (folders : List Folder) (id : String) : Except Problem (List Folder) :=
-      match unknown (some id) folders with
-      | some problem => .error problem
-      | none => .ok (dissolve id folders)
-
     /-- Whether the move of `id` swaps these two neighbors. -/
     def swaps (id : String) (down : Bool) (first second : String) : Bool :=
       (if down then first else second) = id
@@ -202,12 +193,73 @@ leanfran::lean! {
         ⟨id, title, if target = some id then thread :: others else others, file thread target folders⟩
           :: file thread target rest
 
+    /-! The tree: the threads in Root and the folder of the unfiled threads besides the folders. -/
+
+    /-- Every thread that has a place of its own. -/
+    def stored (tree : Tree) : List String := tree.threads ++ filed tree.folders
+
+    /-- Why the tree cannot be stored. -/
+    def problem (tree : Tree) : Option Problem :=
+      match folderProblem tree.folders with
+      | some problem => some problem
+      | none =>
+        match repeated (stored tree) with
+        | some thread => some (.duplicateThread thread)
+        | none => unknown tree.defaultFolder tree.folders
+
     /-- Moves a thread to a folder, or to Root without a target. -/
-    def moveThread (folders : List Folder) (thread : String) (target : Option String) :
-        Except Problem (List Folder) :=
-      match unknown target folders with
+    def moveThread (tree : Tree) (thread : String) (target : Option String) : Except Problem Tree :=
+      match unknown target tree.folders with
       | some problem => .error problem
-      | none => .ok (file thread target folders)
+      | none =>
+        let others := tree.threads.filter fun other => other ≠ thread
+        .ok ⟨if target = none then thread :: others else others, file thread target tree.folders,
+          tree.defaultFolder⟩
+
+    /-- The directory that holds a folder. -/
+    def parentOf (id : String) (folders : List Folder) : Option String :=
+      ((rows none folders).find? fun row => row.id = id).bind fun row => row.parent
+
+    /-- What a deleted folder leaves. -/
+    structure Deleted where
+      tree : Tree
+      /-- The threads that were stored in the folder or in a folder in it. -/
+      threads : List String
+      /-- Whether the unfiled threads were in it too. -/
+      hadUnfiled : Bool
+      deriving Repr
+
+    /-- Deletes a folder with everything in it. When it showed the unfiled threads, the directory above
+    shows them from then on. -/
+    def deleteFolder (tree : Tree) (id : String) : Except Problem Deleted :=
+      match find id tree.folders with
+      | none => .error (.unknownFolder id)
+      | some gone =>
+        let hadUnfiled := tree.defaultFolder.any (ids [gone]).contains
+        .ok ⟨⟨tree.threads, remove id tree.folders,
+            if hadUnfiled then parentOf id tree.folders else tree.defaultFolder⟩,
+          filed [gone], hadUnfiled⟩
+
+    /-- Those of the threads `live` that were in the deleted folder. -/
+    def leaving (tree : Tree) (deleted : Deleted) (live : List String) : List String :=
+      let places := stored tree
+      live.filter fun thread =>
+        deleted.threads.contains thread || (deleted.hadUnfiled && !places.contains thread)
+
+    /-- Puts everything into a new folder, which makes room for a level above. -/
+    def wrapInbox (tree : Tree) (id : String) : Except Problem Tree :=
+      let after : Tree := ⟨[], [⟨id, "Inbox", tree.threads, tree.folders⟩], tree.defaultFolder.or (some id)⟩
+      match problem after with
+      | some problem => .error problem
+      | none => .ok after
+
+    /-- Takes the only folder of Root away and leaves what is in it. Nothing happens when Root holds
+    anything else. -/
+    def unwrapTop (tree : Tree) : Option Tree :=
+      match tree.threads, tree.folders with
+      | [], [⟨id, _, threads, folders⟩] =>
+        some ⟨threads, folders, if tree.defaultFolder = some id then none else tree.defaultFolder⟩
+      | _, _ => none
 
     /-! What the changes do. -/
 
@@ -235,6 +287,12 @@ leanfran::lean! {
       have := congrArg (List.flatMap Prod.snd) (rows_parent parent none folders)
       simpa [filed, List.flatMap_map] using this
 
+    theorem rows_titles (parent : Option String) (folders : List Folder) :
+        (rows parent folders).map (fun row => row.title) = (rows none folders).map fun row => row.title := by
+      match folders with
+      | [] => simp [rows]
+      | ⟨id, title, threads, folders⟩ :: rest => simp [rows, rows_titles parent rest]
+
     theorem ids_cons (id title : String) (threads : List String) (folders rest : List Folder) :
         ids (⟨id, title, threads, folders⟩ :: rest) = id :: (ids folders ++ ids rest) := by
       rw [ids, rows, List.map_cons, List.map_append, rows_ids, rows_ids]
@@ -254,9 +312,6 @@ leanfran::lean! {
 
     theorem ids_append (a b : List Folder) : ids (a ++ b) = ids a ++ ids b := by
       simp [ids, rows_append]
-
-    theorem filed_append (a b : List Folder) : filed (a ++ b) = filed a ++ filed b := by
-      simp [filed, rows_append]
 
     /-- Renaming changes one title and nothing else. -/
     theorem retitle_rows (id title : String) (parent : Option String) (folders : List Folder) :
@@ -299,8 +354,8 @@ leanfran::lean! {
 
     /-- Folders are stored exactly when their ids are there and differ, every folder has a title, no
     thread is in two places, and Root and the folders fit into eight levels. -/
-    theorem problem_none_iff (folders : List Folder) :
-        (problem folders).isNone
+    theorem folderProblem_none_iff (folders : List Folder) :
+        (folderProblem folders).isNone
           = (!(ids folders).contains "" && decide (ids folders).Nodup
             && (rows none folders).all (fun row => !isBlank row.title)
             && decide (filed folders).Nodup && decide (height folders < 8)) := by
@@ -310,7 +365,7 @@ leanfran::lean! {
           ↔ (rows none folders).all (fun row => !isBlank row.title) = true := by simp
       rw [Bool.eq_iff_iff]
       simp only [Bool.and_eq_true, decide_eq_true_eq, ← h1, ← h2, ← h3]
-      unfold problem
+      unfold folderProblem
       cases (ids folders).contains "" with
       | true => simp
       | false =>
@@ -325,8 +380,8 @@ leanfran::lean! {
             | none => by_cases h : 8 ≤ height folders <;> simp [maxLevels, h] <;> omega
 
     /-- The reported problem is there. -/
-    theorem problem_names (folders : List Folder) :
-        (match problem folders with
+    theorem folderProblem_names (folders : List Folder) :
+        (match folderProblem folders with
           | none => true
           | some .missingId => (ids folders).contains ""
           | some (.duplicateId id) => decide (1 < (ids folders).count id)
@@ -334,7 +389,7 @@ leanfran::lean! {
           | some (.duplicateThread thread) => decide (1 < (filed folders).count thread)
           | some .tooDeep => decide (8 ≤ height folders)
           | some _ => false) = true := by
-      unfold problem
+      unfold folderProblem
       cases h1 : (ids folders).contains "" with
       | true => simp
       | false =>
@@ -352,15 +407,15 @@ leanfran::lean! {
             | some thread => simpa using repeated_some _ _ h4
             | none => by_cases h : 8 ≤ height folders <;> simp [maxLevels, h]
 
-    theorem valid_spec (folders : List Folder) (h : (problem folders).isSome = false) :
+    theorem valid_spec (folders : List Folder) (h : (folderProblem folders).isSome = false) :
         (ids folders).Nodup ∧ (filed folders).Nodup ∧ height folders < 8 := by
-      have := problem_none_iff folders
-      rw [show (problem folders).isNone = true by simpa using h] at this
+      have := folderProblem_none_iff folders
+      rw [show (folderProblem folders).isNone = true by simpa using h] at this
       simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.true_eq] at this
       exact ⟨this.1.1.1.2, this.1.2, this.2⟩
 
     theorem checked_ok (folders after : List Folder) (h : checked folders = .ok after) :
-        after = folders ∧ problem folders = none := by
+        after = folders ∧ folderProblem folders = none := by
       unfold checked at h
       split at h
       . simp at h
@@ -704,12 +759,12 @@ leanfran::lean! {
 
     /-- A new folder is empty and the last one of its directory. Everything else stays. -/
     theorem create_spec (folders : List Folder) (parent : Option String) (id title : String) :
-        (problem folders).isSome = true ∨ (createFolder folders parent id title).toOption.all (fun after =>
-          (problem after).isNone
+        (folderProblem folders).isSome = true ∨ (createFolder folders parent id title).toOption.all (fun after =>
+          (folderProblem after).isNone
             && decide ((rows none after).Perm (rows none folders ++ [⟨id, title, parent, []⟩]))
             && (directories folders).all fun p =>
               siblings after p = siblings folders p ++ if parent = p then [id] else []) = true := by
-      cases hv : (problem folders).isSome with
+      cases hv : (folderProblem folders).isSome with
       | true => left; rfl
       | false =>
         right
@@ -737,7 +792,7 @@ leanfran::lean! {
     /-- A new folder is refused in an unknown directory, without an id or a title, with an id that is
     taken, and below the last level. -/
     theorem create_refused (folders : List Folder) (parent : Option String) (id title : String) :
-        (problem folders).isSome = true ∨
+        (folderProblem folders).isSome = true ∨
           (match createFolder folders parent id title with
             | .error (.unknownFolder i) => parent = some i && !(ids folders).contains i
             | .error .missingId => id = ""
@@ -746,12 +801,12 @@ leanfran::lean! {
             | .error .tooDeep => decide (8 ≤ height (insert parent ⟨id, title, [], []⟩ folders))
             | .error _ => false
             | .ok _ => parent.all (ids folders).contains) = true := by
-      cases hv : (problem folders).isSome with
+      cases hv : (folderProblem folders).isSome with
       | true => left; rfl
       | false =>
         right
-        have valid := problem_none_iff folders
-        rw [show (problem folders).isNone = true by simpa using hv] at valid
+        have valid := folderProblem_none_iff folders
+        rw [show (folderProblem folders).isNone = true by simpa using hv] at valid
         simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.true_eq, Bool.not_eq_true'] at valid
         obtain ⟨⟨⟨⟨blank, hn⟩, titles⟩, once⟩, -⟩ := valid
         unfold createFolder
@@ -777,7 +832,7 @@ leanfran::lean! {
             | none => rfl
             | some parent => simpa using ht parent rfl
           | error reason =>
-            have names := problem_names (insert parent ⟨id, title, [], []⟩ folders)
+            have names := folderProblem_names (insert parent ⟨id, title, [], []⟩ folders)
             unfold checked at hc
             split at hc
             . next reason' hp =>
@@ -818,14 +873,14 @@ leanfran::lean! {
     /-- A moved folder is the last one of its new directory and keeps everything in it. All other folders
     keep their directory and their order. -/
     theorem move_spec (folders : List Folder) (id : String) (target : Option String) :
-        (problem folders).isSome = true ∨ (moveFolder folders id target).toOption.all (fun after =>
-          (problem after).isNone
+        (folderProblem folders).isSome = true ∨ (moveFolder folders id target).toOption.all (fun after =>
+          (folderProblem after).isNone
             && decide ((rows none after).Perm ((rows none folders).map fun row =>
                 if row.id = id then { row with parent := target } else row))
             && (directories folders).all fun p => siblings after p
               = (siblings folders p).filter (fun i => i ≠ id) ++ if target = p then [id] else [])
           = true := by
-      cases hv : (problem folders).isSome with
+      cases hv : (folderProblem folders).isSome with
       | true => left; rfl
       | false =>
         right
@@ -883,7 +938,7 @@ leanfran::lean! {
     /-- A move is refused for an unknown folder or directory, into the folder itself or a folder in it,
     and when the folders do not fit into eight levels afterwards. -/
     theorem move_refused (folders : List Folder) (id : String) (target : Option String) :
-        (problem folders).isSome = true ∨
+        (folderProblem folders).isSome = true ∨
           (match moveFolder folders id target with
             | .error (.unknownFolder i) => !(ids folders).contains i && (i = id || target = some i)
             | .error .intoItself => (find id folders).any fun moved => target.any (ids [moved]).contains
@@ -892,12 +947,12 @@ leanfran::lean! {
             | .error _ => false
             | .ok _ => (ids folders).contains id && (find id folders).all fun moved =>
                 !target.any (ids [moved]).contains) = true := by
-      cases hv : (problem folders).isSome with
+      cases hv : (folderProblem folders).isSome with
       | true => left; rfl
       | false =>
         right
-        have valid := problem_none_iff folders
-        rw [show (problem folders).isNone = true by simpa using hv] at valid
+        have valid := folderProblem_none_iff folders
+        rw [show (folderProblem folders).isNone = true by simpa using hv] at valid
         simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.true_eq, Bool.not_eq_true'] at valid
         obtain ⟨⟨⟨⟨blank, hn⟩, titles⟩, once⟩, -⟩ := valid
         unfold moveFolder
@@ -946,8 +1001,8 @@ leanfran::lean! {
               cases hc : checked (insert target moved (remove id folders)) with
               | ok => simp [known, hi]
               | error reason =>
-                have why := problem_none_iff (insert target moved (remove id folders))
-                have names := problem_names (insert target moved (remove id folders))
+                have why := folderProblem_none_iff (insert target moved (remove id folders))
+                have names := folderProblem_names (insert target moved (remove id folders))
                 unfold checked at hc
                 split at hc
                 . next reason' hp =>
@@ -983,7 +1038,7 @@ leanfran::lean! {
     /-- Only the title of the folder changes. -/
     theorem rename_rows (folders : List Folder) (id title : String) :
         (renameFolder folders id title).toOption.all (fun after =>
-          (problem after).isNone && (ids folders).contains id
+          (folderProblem after).isNone && (ids folders).contains id
             && rows none after = (rows none folders).map fun row =>
               if row.id = id then { row with title := title } else row) = true := by
       rw [rename_spec]
@@ -997,265 +1052,668 @@ leanfran::lean! {
           obtain ⟨rfl, hp⟩ := checked_ok _ _ hc
           simp [Except.toOption, hp, retitle_rows]
 
-    theorem direct_missing (id : String) (folders : List Folder) (h : id ∉ ids folders) :
-        direct id folders = [] := by
-      induction folders with
-      | nil => simp [direct]
-      | cons first rest ih =>
-        obtain ⟨other, title, threads, below⟩ := first
-        simp only [ids_cons, List.mem_cons, List.mem_append, not_or] at h
-        simp [direct, Ne.symm h.1, ih h.2.2]
-
-    theorem dissolve_missing (id : String) (folders : List Folder) (h : id ∉ ids folders) :
-        dissolve id folders = folders := by
-      induction folders using forest with
-      | nil => simp [dissolve]
-      | cons other title threads folders rest ih1 ih2 =>
-        simp only [ids_cons, List.mem_cons, List.mem_append, not_or] at h
-        simp [dissolve, ih1 h.2.1, ih2 h.2.2, Ne.symm h.1, direct_missing _ _ h.2.1]
-
-    /-- Deleting a folder loses no thread: those that no folder holds afterwards were directly in it, and
-    it was in Root. -/
-    theorem dissolve_filed (id : String) (folders : List Folder) :
-        (filed folders).Perm (filed (dissolve id folders) ++ direct id folders) := by
-      induction folders using forest with
-      | nil => simp [dissolve, direct, filed_nil]
-      | cons other title threads folders rest ih1 ih2 =>
-        by_cases e : other = id
-        . simp only [dissolve, direct, e, ite_true, filed_cons, filed_append]
-          refine ((ih2.append_left _).append_left threads).trans ?_
-          simp only [← List.append_assoc]
-          refine List.Perm.append_right _ ?_
-          simp only [List.append_assoc]
-          exact List.perm_append_comm.trans (by simp)
-        . simp only [dissolve, direct, e, ite_false, filed_cons, List.append_assoc]
-          refine List.Perm.append_left _ ?_
-          refine (ih1.append ih2).trans ?_
-          exact (List.perm_append_comm.append_right _).trans (by simp)
-
-    /-- What a row becomes when the folder `gone` goes. -/
-    def adopt (gone row : Row) : Row :=
-      { row with
-        parent := if row.parent = some gone.id then gone.parent else row.parent
-        threads := if gone.parent = some row.id then row.threads ++ gone.threads else row.threads }
-
     theorem rows_of_id (q : Option String) (folders : List Folder) (row : Row) (h : row ∈ rows q folders) :
         row.id ∈ ids folders := by rw [← rows_ids q]; exact List.mem_map_of_mem h
 
-    theorem rows_parents (q : Option String) (folders : List Folder) :
-        ∀ row ∈ rows q folders, row.parent = q ∨ ∃ i ∈ ids folders, row.parent = some i := by
-      induction folders using forest generalizing q with
-      | nil => simp [rows]
-      | cons id title threads folders rest ih1 ih2 =>
-        intro row h
-        simp only [rows, List.mem_cons, List.mem_append] at h
-        simp only [ids_cons, List.mem_cons, List.mem_append]
-        rcases h with rfl | h | h
-        . exact .inl rfl
-        . rcases ih1 _ row h with h | ⟨i, hi, h⟩
-          . exact .inr ⟨id, .inl rfl, h⟩
-          . exact .inr ⟨i, .inr (.inl hi), h⟩
-        . rcases ih2 _ row h with h | ⟨i, hi, h⟩
-          . exact .inl h
-          . exact .inr ⟨i, .inr (.inr hi), h⟩
+    /-! Deletion. -/
 
-    /-- A part of a tree that has nothing to do with the deleted folder stays as it is. -/
-    theorem adopt_apart (gone : Row) (q : Option String) (folders : List Folder) (hq : q ≠ some gone.id)
-        (hid : gone.id ∉ ids folders) (hp : ∀ i ∈ ids folders, gone.parent ≠ some i) :
-        ((rows q folders).filter fun row => row.id ≠ gone.id).map (adopt gone) = rows q folders := by
-      have keep : (rows q folders).filter (fun row => row.id ≠ gone.id) = rows q folders := by
+    theorem mem_filed (q : Option String) (folders : List Folder) (row : Row) (h : row ∈ rows q folders) :
+        ∀ thread ∈ row.threads, thread ∈ filed folders := by
+      intro thread ht
+      rw [← rows_filed q]
+      exact List.mem_flatMap.2 ⟨row, h, ht⟩
+
+    theorem known_of_find (id : String) (folders : List Folder) (gone : Folder) (h : find id folders = some gone) :
+        id ∈ ids folders := by
+      by_cases hi : id ∈ ids folders
+      . exact hi
+      . rw [(find_none _ _).2 hi] at h; simp at h
+
+    theorem find_part (id : String) (folders rest : List Folder) (gone : Folder)
+        (hr : ∀ i ∈ ids folders, i ∉ ids rest) (h : (find id folders).or (find id rest) = some gone) :
+        (find id folders = some gone ∧ id ∉ ids rest) ∨ (find id rest = some gone ∧ id ∉ ids folders) := by
+      cases hb : find id folders with
+      | none => exact .inr ⟨by simpa [hb] using h, (find_none _ _).1 hb⟩
+      | some found =>
+        simp only [hb, Option.some_or, Option.some.injEq] at h
+        exact .inl ⟨by rw [h], hr _ (known_of_find _ _ _ hb)⟩
+
+    /-- Taking a folder out keeps every row that is not in it. -/
+    theorem remove_filter (id : String) (q : Option String) (folders : List Folder) (gone : Folder)
+        (hn : (ids folders).Nodup) (hg : find id folders = some gone) :
+        rows q (remove id folders) = (rows q folders).filter fun row => !(ids [gone]).contains row.id := by
+      have keep (q : Option String) (fs : List Folder) (h : ∀ i ∈ ids fs, i ∉ ids [gone]) :
+          (rows q fs).filter (fun row => !(ids [gone]).contains row.id) = rows q fs := by
         rw [List.filter_eq_self]
-        intro row h
-        simp only [decide_eq_true_eq]
-        intro e
-        exact hid (e ▸ rows_of_id q folders row h)
-      rw [keep]
-      conv => rhs; rw [← List.map_id (rows q folders)]
-      apply List.map_congr_left
-      intro row h
-      have h1 : row.parent ≠ some gone.id := by
-        rcases rows_parents q folders row h with h | ⟨i, hi, h⟩
-        . rw [h]; exact hq
-        . rw [h]; intro e; simp at e; exact hid (e ▸ hi)
-      have h2 := hp _ (rows_of_id q folders row h)
-      simp [adopt, h1, h2]
-
-    theorem adopt_children (gone : Row) (folders : List Folder)
-        (hid : gone.id ∉ ids folders) (hp : ∀ i ∈ ids folders, gone.parent ≠ some i) :
-        ((rows (some gone.id) folders).filter fun row => row.id ≠ gone.id).map (adopt gone)
-          = rows gone.parent folders := by
-      induction folders with
-      | nil => simp [rows]
-      | cons first rest ih =>
-        obtain ⟨id, title, threads, below⟩ := first
-        simp only [ids_cons, List.mem_cons, List.mem_append, not_or] at hid hp
-        have hb := adopt_apart gone (some id) below (by simpa using Ne.symm hid.1) hid.2.1
-          (fun i hi => hp i (.inr (.inl hi)))
-        have := ih hid.2.2 (fun i hi => hp i (.inr (.inr hi)))
-        have h1 := hp id (.inl rfl)
-        simp only [ne_eq, decide_not] at hb this
-        simp [rows, Ne.symm hid.1, hb, this, adopt, h1]
-
-    theorem direct_of_row (gone : Row) (q : Option String) (folders : List Folder)
-        (hn : (ids folders).Nodup) (hf : ∀ i ∈ ids folders, q ≠ some i) (hg : gone ∈ rows q folders) :
-        direct gone.id folders = if gone.parent = q then gone.threads else [] := by
-      induction folders with
-      | nil => simp [rows] at hg
-      | cons first rest ih =>
-        obtain ⟨id, title, threads, below⟩ := first
-        simp only [ids_cons, List.mem_cons, List.mem_append, List.nodup_cons, List.nodup_append, not_or]
-          at hn hf
-        obtain ⟨⟨hib, hir⟩, hnb, hnr, hbr⟩ := hn
-        simp only [rows, List.mem_cons, List.mem_append] at hg
-        rcases hg with rfl | hg | hg
-        . simp [direct, direct_missing _ _ hir]
-        . have hm := rows_of_id _ _ _ hg
-          have ne : id ≠ gone.id := fun e => hib (e ▸ hm)
-          have hr : gone.id ∉ ids rest := fun h => hbr _ hm _ h rfl
-          have hq : gone.parent ≠ q := by
-            rcases rows_parents _ _ _ hg with h | ⟨i, hi, h⟩
-            . rw [h]; exact (hf id (.inl rfl)).symm
-            . rw [h]; exact (hf i (.inr (.inl hi))).symm
-          simp [direct, ne, direct_missing _ _ hr, hq]
-        . have hm := rows_of_id _ _ _ hg
-          have ne : id ≠ gone.id := fun e => hir (e ▸ hm)
-          simp only [direct, ne, ite_false]
-          exact ih hnr (fun i hi => hf i (.inr (.inr hi))) hg
-
-    theorem dissolve_rows (gone : Row) (q : Option String) (folders : List Folder)
-        (hn : (ids folders).Nodup) (hf : ∀ i ∈ ids folders, q ≠ some i) (hg : gone ∈ rows q folders) :
-        rows q (dissolve gone.id folders)
-          = ((rows q folders).filter fun row => row.id ≠ gone.id).map (adopt gone) := by
+        intro row hr
+        simpa using h _ (rows_of_id _ _ _ hr)
       induction folders using forest generalizing q with
-      | nil => simp [rows] at hg
-      | cons id title threads below rest ih1 ih2 =>
-        simp only [ids_cons, List.mem_cons, List.mem_append, List.nodup_cons, List.nodup_append, not_or]
-          at hn hf
+      | nil => simp [find] at hg
+      | cons other title threads folders rest ih1 ih2 =>
+        simp only [ids_cons, List.nodup_cons, List.mem_append, List.nodup_append, not_or] at hn
         obtain ⟨⟨hib, hir⟩, hnb, hnr, hbr⟩ := hn
-        have hq : q ≠ some id := hf id (.inl rfl)
-        have fresh : ∀ i ∈ ids below, some id ≠ some i := by
-          intro i hi e; simp at e; exact hib (e ▸ hi)
-        simp only [rows, List.mem_cons, List.mem_append] at hg
-        simp only [dissolve, rows, List.filter_cons, List.filter_append]
-        rcases hg with rfl | hg | hg
-        . have h1 := adopt_children ⟨id, title, q, threads⟩ below hib (fun i hi => hf i (.inr (.inl hi)))
-          have h2 := adopt_apart ⟨id, title, q, threads⟩ q rest hq hir (fun i hi => hf i (.inr (.inr hi)))
-          simp only at h1 h2
-          simp only [ite_true, dissolve_missing _ _ hir, rows_append, ne_eq, not_true_eq_false, decide_false,
-            Bool.false_eq_true, ite_false, List.map_append]
-          simp only [ne_eq] at h1 h2
-          rw [h1, h2]
-        . have hm := rows_of_id _ _ _ hg
-          have ne : id ≠ gone.id := fun e => hib (e ▸ hm)
-          have hr : gone.id ∉ ids rest := fun h => hbr _ hm _ h rfl
-          have inside : ∀ i ∈ ids rest, gone.parent ≠ some i := by
-            intro i hi e
-            rcases rows_parents _ _ _ hg with h | ⟨j, hj, h⟩
-            . rw [h] at e; simp at e; exact hir (e ▸ hi)
-            . rw [h] at e; simp at e; exact hbr j hj i hi e
-          have h2 := adopt_apart gone q rest (hf _ (.inr (.inl hm))) hr inside
-          have hd := direct_of_row gone (some id) below hnb fresh hg
-          have hp : q ≠ some gone.id := hf _ (.inr (.inl hm))
-          simp only [ne, ite_false, dissolve_missing _ _ hr, ne_eq, not_false_eq_true, decide_true, ite_true,
-            List.map_cons, List.map_append, rows]
-          simp only [ne_eq] at h2 ih1
-          rw [h2, ih1 (some id) hnb fresh hg, hd]
-          congr 1
-          simp only [adopt, hp, ite_false]
-          split <;> simp
-        . have hm := rows_of_id _ _ _ hg
-          have ne : id ≠ gone.id := fun e => hir (e ▸ hm)
-          have hb : gone.id ∉ ids below := fun h => hbr _ h _ hm rfl
-          have outside : ∀ i, i = id ∨ i ∈ ids below → gone.parent ≠ some i := by
-            intro i hi e
-            rcases rows_parents _ _ _ hg with h | ⟨j, hj, h⟩
-            . rw [h] at e; exact hf i (hi.imp_right .inl) e
-            . rw [h] at e; simp at e; subst e
-              rcases hi with rfl | hi
-              . exact hir hj
-              . exact hbr _ hi _ hj rfl
-          have h1 := adopt_apart gone (some id) below (by simpa using ne) hb (fun i hi => outside i (.inr hi))
-          have hp : q ≠ some gone.id := hf _ (.inr (.inr hm))
-          simp only [ne, ite_false, dissolve_missing _ _ hb, direct_missing _ _ hb, List.append_nil, ne_eq,
-            not_false_eq_true, decide_true, ite_true, List.map_cons, List.map_append, rows]
-          simp only [ne_eq] at h1 ih2
-          rw [h1, ih2 q hnr (fun i hi => hf i (.inr (.inr hi))) hg]
-          congr 1
-          simp [adopt, hp, outside id (.inl rfl)]
+        simp only [find] at hg
+        simp only [remove]
+        by_cases e : other = id
+        . subst e
+          simp only [ite_true, Option.some.injEq] at hg
+          subst hg
+          have all : (rows (some other) folders).filter
+              (fun row => !(ids [⟨other, title, threads, folders⟩]).contains row.id) = [] := by
+            rw [List.filter_eq_nil_iff]
+            intro row hr
+            simp [ids_cons, rows_of_id _ _ _ hr]
+          have others := keep q rest (by
+            intro i hi h
+            simp only [ids_cons, ids_nil, List.append_nil, List.mem_cons] at h
+            rcases h with rfl | h
+            . exact hir hi
+            . exact hbr _ h _ hi rfl)
+          simp only [ite_true, remove_missing _ _ hir, rows, List.filter_cons, List.filter_append, all, others]
+          simp [ids_cons]
+        . simp only [e, ite_false] at hg
+          simp only [e, ite_false, rows, List.filter_cons, List.filter_append]
+          rcases find_part _ _ _ _ (fun i hi hr => hbr _ hi _ hr rfl) hg with ⟨h, hr⟩ | ⟨h, hb⟩
+          . have sub := find_ids _ _ _ h
+            have first : other ∉ ids [gone] := fun h => hib (sub _ h)
+            rw [ih1 _ hnb h, remove_missing _ _ hr, keep q rest fun i hi h => hbr _ (sub _ h) _ hi rfl]
+            simp [first]
+          . have sub := find_ids _ _ _ h
+            have first : other ∉ ids [gone] := fun h => hir (sub _ h)
+            rw [ih2 _ hnr h, remove_missing _ _ hb, keep _ folders fun i hi h => hbr _ hi _ (sub _ h) rfl]
+            simp [first]
 
-    /-- The folder goes, its folders take its place, and its threads go to the directory above. Nothing
-    else changes. -/
-    theorem delete_spec (folders : List Folder) (id : String) :
-        (problem folders).isSome = true ∨
-          (match (rows none folders).find? (fun row => row.id = id), deleteFolder folders id with
-            | some gone, .ok after => decide (rows none after
-                = ((rows none folders).filter fun row => row.id ≠ id).map (adopt gone))
+    theorem pathTo_ids (id : String) (folders : List Folder) : ∀ i ∈ pathTo id folders, i ∈ ids folders := by
+      induction folders using forest with
+      | nil => simp [pathTo]
+      | cons other title threads below rest ih1 ih2 =>
+        intro i hi
+        simp only [ids_cons, List.mem_cons, List.mem_append]
+        simp only [pathTo] at hi
+        split at hi
+        . simp at hi; exact .inl hi
+        . split at hi
+          . exact .inr (.inr (ih2 i hi))
+          . next hp =>
+            rcases List.mem_cons.1 hi with h | h
+            . exact .inl h
+            . exact .inr (.inl (ih1 i h))
+
+    theorem pathTo_nil (id : String) (folders : List Folder) : pathTo id folders = [] ↔ id ∉ ids folders := by
+      induction folders using forest with
+      | nil => simp [pathTo, ids_nil]
+      | cons other title threads below rest ih1 ih2 =>
+        simp only [pathTo, ids_cons, List.mem_cons, List.mem_append, not_or]
+        by_cases e : other = id
+        . simp [e]
+        . simp only [e, ite_false, Ne.symm e, not_false_eq_true, true_and]
+          split
+          . next h => simp [ih1.1 h, ih2]
+          . next h => simp [mt ih1.2 h]
+
+    theorem pathTo_missing (id : String) (folders : List Folder) (h : id ∉ ids folders) : pathTo id folders = [] :=
+      (pathTo_nil id folders).2 h
+
+    theorem pathTo_known (id : String) (folders : List Folder) (h : id ∈ ids folders) : pathTo id folders ≠ [] :=
+      mt (pathTo_nil id folders).1 (not_not_intro h)
+
+    theorem pathTo_below (id other title : String) (threads : List String) (below rest : List Folder)
+        (e : other ≠ id) (h : id ∈ ids below) :
+        pathTo id (⟨other, title, threads, below⟩ :: rest) = other :: pathTo id below := by
+      have := pathTo_known _ _ h
+      simp only [pathTo, e, ite_false]
+
+    /-- A folder is in another one exactly when the path to it leads through that one. -/
+    theorem pathTo_through (id : String) (folders : List Folder) (gone : Folder) (hn : (ids folders).Nodup)
+        (hg : find id folders = some gone) :
+        ∀ i ∈ ids folders, id ∈ pathTo i folders ↔ i ∈ ids [gone] := by
+      induction folders using forest with
+      | nil => simp [find] at hg
+      | cons other title threads below rest ih1 ih2 =>
+        simp only [ids_cons, List.nodup_cons, List.mem_append, List.nodup_append, not_or] at hn
+        obtain ⟨⟨hib, hir⟩, hnb, hnr, hbr⟩ := hn
+        simp only [find] at hg
+        intro i hi
+        simp only [ids_cons, List.mem_cons, List.mem_append] at hi
+        have inRest (h : i ∈ ids rest) : pathTo i (⟨other, title, threads, below⟩ :: rest) = pathTo i rest := by
+          have ne : other ≠ i := fun e => hir (e ▸ h)
+          simp only [pathTo, ne, ite_false, pathTo_missing _ _ fun hb => hbr _ hb _ h rfl]
+        by_cases e : other = id
+        . subst e
+          simp only [ite_true, Option.some.injEq] at hg
+          subst hg
+          simp only [ids_cons, ids_nil, List.append_nil, List.mem_cons]
+          rcases hi with rfl | hi | hi
+          . simp [pathTo]
+          . have ne : other ≠ i := fun e => hib (e ▸ hi)
+            simp [pathTo_below _ _ _ _ _ _ ne hi, hi]
+          . rw [inRest hi]
+            constructor
+            . intro h; exact absurd (pathTo_ids _ _ _ h) hir
+            . rintro (rfl | h)
+              . exact absurd hi hir
+              . exact absurd rfl (hbr _ h _ hi)
+        . simp only [e, ite_false] at hg
+          rcases find_part _ _ _ _ (fun i hi hr => hbr _ hi _ hr rfl) hg with ⟨h, hr⟩ | ⟨h, hb⟩
+          . have sub := find_ids _ _ _ h
+            rcases hi with rfl | hi | hi
+            . simp only [pathTo, ite_true, List.mem_singleton, Ne.symm e, false_iff]
+              exact fun h => hib (sub _ h)
+            . have ne : other ≠ i := fun e => hib (e ▸ hi)
+              simp [pathTo_below _ _ _ _ _ _ ne hi, Ne.symm e, ih1 hnb h i hi]
+            . rw [inRest hi]
+              exact ⟨fun h => absurd (pathTo_ids _ _ _ h) hr, fun h => absurd rfl (hbr _ (sub _ h) _ hi)⟩
+          . have sub := find_ids _ _ _ h
+            rcases hi with rfl | hi | hi
+            . simp only [pathTo, ite_true, List.mem_singleton, Ne.symm e, false_iff]
+              exact fun h => hir (sub _ h)
+            . have ne : other ≠ i := fun e => hib (e ▸ hi)
+              simp only [pathTo_below _ _ _ _ _ _ ne hi, List.mem_cons, Ne.symm e, false_or]
+              exact ⟨fun h => absurd (pathTo_ids _ _ _ h) hb, fun h => absurd rfl (hbr _ hi _ (sub _ h))⟩
+            . rw [inRest hi]; exact ih2 hnr h i hi
+
+    /-- The directory of a folder is not in that folder. -/
+    theorem parent_outside (id : String) (q : Option String) (folders : List Folder) (gone : Folder)
+        (hn : (ids folders).Nodup) (hg : find id folders = some gone) :
+        ∀ row ∈ rows q folders, row.id = id →
+          row.parent = q ∨ ∃ p ∈ ids folders, row.parent = some p ∧ p ∉ ids [gone] := by
+      induction folders using forest generalizing q with
+      | nil => simp [find] at hg
+      | cons other title threads below rest ih1 ih2 =>
+        simp only [ids_cons, List.nodup_cons, List.mem_append, List.nodup_append, not_or] at hn
+        obtain ⟨⟨hib, hir⟩, hnb, hnr, hbr⟩ := hn
+        simp only [find] at hg
+        intro row hr hid
+        simp only [rows, List.mem_cons, List.mem_append] at hr
+        simp only [ids_cons, List.mem_cons, List.mem_append]
+        rcases hr with rfl | hr | hr
+        . exact .inl rfl
+        . have hm := hid ▸ rows_of_id _ _ _ hr
+          have ne : other ≠ id := fun e => hib (e ▸ hm)
+          simp only [ne, ite_false] at hg
+          rcases find_part _ _ _ _ (fun i hi hr => hbr _ hi _ hr rfl) hg with ⟨h, -⟩ | ⟨-, hb⟩
+          . have sub := find_ids _ _ _ h
+            rcases ih1 _ hnb h row hr hid with h | ⟨p, hp, h, ho⟩
+            . exact .inr ⟨other, .inl rfl, h, fun h => hib (sub _ h)⟩
+            . exact .inr ⟨p, .inr (.inl hp), h, ho⟩
+          . exact absurd hm hb
+        . have hm := hid ▸ rows_of_id _ _ _ hr
+          have ne : other ≠ id := fun e => hir (e ▸ hm)
+          simp only [ne, ite_false] at hg
+          rcases find_part _ _ _ _ (fun i hi hr => hbr _ hi _ hr rfl) hg with ⟨-, hb⟩ | ⟨h, -⟩
+          . exact absurd hm hb
+          . rcases ih2 q hnr h row hr hid with h | ⟨p, hp, h, ho⟩
+            . exact .inl h
+            . exact .inr ⟨p, .inr (.inr hp), h, ho⟩
+
+    theorem remove_height (id : String) (folders : List Folder) : height (remove id folders) ≤ height folders := by
+      induction folders using forest with
+      | nil => simp [remove]
+      | cons other title threads below rest ih1 ih2 =>
+        simp only [remove]
+        split <;> simp only [height] <;> omega
+
+    theorem sublist_threads {a b : List Row} (h : a.Sublist b) :
+        (a.flatMap fun row => row.threads).Sublist (b.flatMap fun row => row.threads) := by
+      induction h with
+      | slnil => simp
+      | cons row _ ih => exact ih.trans (List.sublist_append_right _ _)
+      | cons_cons row _ ih => exact ih.append_left _
+
+    /-- Folders that lose rows can still be stored. -/
+    theorem folderProblem_less (folders after : List Folder) (h : folderProblem folders = none)
+        (hr : (rows none after).Sublist (rows none folders)) (hh : height after ≤ height folders) :
+        folderProblem after = none := by
+      have before := folderProblem_none_iff folders
+      have now := folderProblem_none_iff after
+      rw [h] at before
+      simp only [Option.isNone_none, Bool.true_eq, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+        List.contains_eq_mem, decide_eq_false_iff_not, List.all_eq_true] at before
+      obtain ⟨⟨⟨⟨blank, hn⟩, titles⟩, once⟩, depth⟩ := before
+      have hi : (ids after).Sublist (ids folders) := hr.map _
+      have hf : (filed after).Sublist (filed folders) := sublist_threads hr
+      rw [← Option.isNone_iff_eq_none, now]
+      simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+        List.contains_eq_mem, decide_eq_false_iff_not, List.all_eq_true]
+      exact ⟨⟨⟨⟨fun h => blank (hi.subset h), hn.sublist hi⟩, fun row h => titles row (hr.subset h)⟩,
+        once.sublist hf⟩, by omega⟩
+
+    /-- A tree is stored exactly when its folders are, no thread is in two places, Root included, and the
+    folder of the unfiled threads is there. -/
+    theorem problem_none_iff (tree : Tree) :
+        (problem tree).isNone
+          = ((folderProblem tree.folders).isNone && decide (tree.threads ++ filed tree.folders).Nodup
+            && tree.defaultFolder.all (ids tree.folders).contains) := by
+      have h := repeated_none (stored tree)
+      unfold stored at h
+      rw [Bool.eq_iff_iff]
+      simp only [Bool.and_eq_true, decide_eq_true_eq, ← h]
+      unfold problem stored
+      cases folderProblem tree.folders with
+      | some => simp
+      | none =>
+        cases repeated (tree.threads ++ filed tree.folders) with
+        | some => simp
+        | none =>
+          cases tree.defaultFolder with
+          | none => simp [unknown]
+          | some id => by_cases h : id ∈ ids tree.folders <;> simp [unknown, h]
+
+    /-- The reported problem is there. -/
+    theorem problem_names (tree : Tree) :
+        (match problem tree with
+          | none => true
+          | some (.unknownFolder id) => tree.defaultFolder = some id && !(ids tree.folders).contains id
+          | some (.duplicateThread thread) => decide (1 < (tree.threads ++ filed tree.folders).count thread)
+          | some reason => folderProblem tree.folders = some reason) = true := by
+      have names := folderProblem_names tree.folders
+      unfold problem
+      cases hf : folderProblem tree.folders with
+      | some reason =>
+        rw [hf] at names
+        cases reason <;> simp_all
+        omega
+      | none =>
+        cases hr : repeated (stored tree) with
+        | some thread => simpa [stored] using repeated_some _ _ hr
+        | none =>
+          cases hd : tree.defaultFolder with
+          | none => simp [unknown]
+          | some id => by_cases h : id ∈ ids tree.folders <;> simp [unknown, h]
+
+    theorem tree_valid (tree : Tree) (h : (problem tree).isSome = false) :
+        folderProblem tree.folders = none ∧ (stored tree).Nodup
+          ∧ ∀ id, tree.defaultFolder = some id → id ∈ ids tree.folders := by
+      have := problem_none_iff tree
+      rw [show (problem tree).isNone = true by simpa using h] at this
+      simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.true_eq, Option.isNone_iff_eq_none] at this
+      refine ⟨this.1.1, this.1.2, fun id e => ?_⟩
+      simpa [e] using this.2
+
+    theorem tree_stored (tree : Tree) (hf : folderProblem tree.folders = none) (hn : (stored tree).Nodup)
+        (hd : ∀ id, tree.defaultFolder = some id → id ∈ ids tree.folders) : problem tree = none := by
+      rw [← Option.isNone_iff_eq_none, problem_none_iff]
+      have : tree.defaultFolder.all (ids tree.folders).contains = true := by
+        cases e : tree.defaultFolder with
+        | none => rfl
+        | some id => simpa using hd id e
+      simp only [stored] at hn
+      simp [hf, hn, this]
+
+    /-- The other changes touch the folders alone. They keep a tree that can be stored when they keep the
+    threads in the folders and every folder. -/
+    theorem folders_keep_tree (tree : Tree) (folders : List Folder) (h : problem tree = none)
+        (hf : folderProblem folders = none) (ht : (filed folders).Perm (filed tree.folders))
+        (hi : ∀ id ∈ ids tree.folders, id ∈ ids folders) : problem { tree with folders := folders } = none := by
+      obtain ⟨-, hn, hd⟩ := tree_valid tree (by simp [h])
+      exact tree_stored _ hf ((ht.append_left tree.threads).nodup_iff.2 hn) fun id e => hi id (hd id e)
+
+    theorem delete_stored (tree : Tree) (id : String) (gone : Folder) (h : (problem tree).isSome = false)
+        (hg : find id tree.folders = some gone) :
+        (filed tree.folders).Perm (filed (remove id tree.folders) ++ filed [gone]) := by
+      have := (remove_rows id none none tree.folders gone (valid_spec _ (by simp [(tree_valid tree h).1])).1 hg).flatMap_right
+        fun row => row.threads
+      rw [List.flatMap_append, List.flatMap_map] at this
+      have same : (fun row : Row => (if row.id = id then { row with parent := none } else row).threads)
+          = fun row => row.threads := by funext row; split <;> rfl
+      rw [same] at this
+      exact this
+
+    /-- The folder goes with every folder whose path leads through it, and with their threads. All other
+    rows stay, and so do the threads in Root. The unfiled threads go to the directory above only when they
+    were in one of those folders. -/
+    theorem delete_spec (tree : Tree) (id : String) :
+        (problem tree).isSome = true ∨
+          (match (rows none tree.folders).find? (fun row => row.id = id), deleteFolder tree id with
+            | some gone, .ok ⟨after, threads, hadUnfiled⟩ =>
+              let inside (folder : String) := (pathTo folder tree.folders).contains id
+              (problem after).isNone
+                && rows none after.folders = (rows none tree.folders).filter (fun row => !inside row.id)
+                && after.threads = tree.threads
+                && decide ((filed after.folders ++ threads).Perm (filed tree.folders))
+                && hadUnfiled = tree.defaultFolder.any inside
+                && after.defaultFolder = if hadUnfiled then gone.parent else tree.defaultFolder
             | none, .error reason => reason = .unknownFolder id
             | _, _ => false) = true := by
-      cases hv : (problem folders).isSome with
+      cases hv : (problem tree).isSome with
       | true => left; rfl
       | false =>
         right
-        have hn := (valid_spec folders hv).1
-        unfold deleteFolder unknown
-        cases hg : (rows none folders).find? fun row => row.id = id with
+        obtain ⟨hf, hs, hd⟩ := tree_valid tree hv
+        have hn := (valid_spec tree.folders (by simp [hf])).1
+        unfold deleteFolder
+        cases hg : find id tree.folders with
         | none =>
-          have : id ∉ ids folders := by
-            intro h
-            simp only [ids, List.mem_map] at h
-            obtain ⟨row, hm, e⟩ := h
-            simp only [List.find?_eq_none, decide_eq_true_eq] at hg
-            exact hg row hm e
+          have := (find_none _ _).1 hg
+          have : (rows none tree.folders).find? (fun row => row.id = id) = none := by
+            rw [List.find?_eq_none]
+            intro row hr e
+            simp only [decide_eq_true_eq] at e
+            exact this (e ▸ rows_of_id _ _ _ hr)
           simp [this]
         | some gone =>
-          have hm := List.mem_of_find?_eq_some hg
-          have e := List.find?_some hg
-          simp only [decide_eq_true_eq] at e
-          subst e
-          have known := rows_of_id _ _ _ hm
-          simp [known, dissolve_rows gone none folders hn (by simp) hm]
+          cases hr : (rows none tree.folders).find? (fun row => row.id = id) with
+          | none =>
+            have known := known_of_find _ _ _ hg
+            simp only [ids, List.mem_map] at known
+            obtain ⟨row, hm, e⟩ := known
+            exact absurd (by simpa using e) (List.find?_eq_none.1 hr row hm)
+          | some row =>
+            have hm := List.mem_of_find?_eq_some hr
+            have hid : row.id = id := by simpa using List.find?_some hr
+            have through := pathTo_through id tree.folders gone hn hg
+            have hrows := remove_filter id none tree.folders gone hn hg
+            have perm := delete_stored tree id gone hv hg
+            have any : tree.defaultFolder.any (ids [gone]).contains
+                = tree.defaultFolder.any fun folder => (pathTo folder tree.folders).contains id := by
+              cases e : tree.defaultFolder with
+              | none => rfl
+              | some folder => simp [through folder (hd folder e)]
+            have kept (i : String) (hi : i ∈ ids tree.folders) (ho : i ∉ ids [gone]) :
+                i ∈ ids (remove id tree.folders) := by
+              have := (remove_ids id tree.folders gone hn hg).mem_iff.1 hi
+              exact (List.mem_append.1 this).resolve_right ho
+            have hp : parentOf id tree.folders = row.parent := by simp [parentOf, hr]
+            have valid : problem ⟨tree.threads, remove id tree.folders,
+                if tree.defaultFolder.any (ids [gone]).contains then parentOf id tree.folders
+                else tree.defaultFolder⟩ = none := by
+              apply tree_stored
+              . apply folderProblem_less _ _ hf _ (remove_height _ _)
+                rw [hrows]; exact List.filter_sublist
+              . have := (perm.append_left tree.threads).nodup_iff.1 hs
+                rw [← List.append_assoc] at this
+                exact (List.nodup_append.1 this).1
+              . intro i e
+                simp only at e
+                split at e
+                . rw [hp] at e
+                  rcases parent_outside id none tree.folders gone hn hg row hm hid with h | ⟨p, h, h', ho⟩
+                  . rw [h] at e; simp at e
+                  . rw [h'] at e; simp at e; subst e; exact kept _ h ho
+                . next h => exact kept i (hd i e) (by simpa [e] using h)
+            have same : (rows none tree.folders).filter (fun row => !(ids [gone]).contains row.id)
+                = (rows none tree.folders).filter
+                  fun row => !(pathTo row.id tree.folders).contains id := by
+              apply List.filter_congr
+              intro row hr
+              simp [through row.id (rows_of_id _ _ _ hr)]
+            rw [any, hp] at valid
+            simp only [valid, hrows, same, any, hp, Option.isNone_none, decide_true, Bool.and_self,
+              perm.symm]
 
-    /-- No thread gets lost: a thread that no folder holds any more was in a folder of Root, so that it is
-    in Root now. -/
-    theorem delete_keeps_threads (folders : List Folder) (id : String) :
-        (deleteFolder folders id).toOption.all (fun after =>
-          decide ((filed folders).Perm (filed after ++ direct id folders))) = true := by
-      unfold deleteFolder
-      cases unknown (some id) folders with
-      | some => rfl
-      | none => simpa [Except.toOption] using dissolve_filed id folders
-
-    /-- The folder of a thread. A thread without one is in Root. -/
+    /-- The folder of a thread. A thread that no folder names has none. -/
     def holder (folders : List Folder) (thread : String) : Option String :=
       ((rows none folders).find? fun row => row.threads.contains thread).map fun row => row.id
 
-    /-- Afterwards the target holds the thread, once, and no other folder does. -/
-    theorem thread_exclusive (folders : List Folder) (thread : String) (target : Option String) :
-        (moveThread folders thread target).toOption.all (fun after =>
-          (rows none after).map (fun row => (row.id, row.threads.count thread))
-            = (ids folders).map fun id => (id, if target = some id then 1 else 0)) = true := by
-      unfold moveThread
-      cases unknown target folders with
-      | some => rfl
-      | none =>
-        simp only [Except.toOption, Option.all_some, decide_eq_true_eq, file_rows, ids, List.map_map]
-        apply List.map_congr_left
-        intro row _
-        have : (row.threads.filter fun t => t ≠ thread).count thread = 0 := by simp [List.count_eq_zero]
-        simp only [Function.comp_apply, List.count_append, this]
-        split <;> simp
+    /-- The directory that shows the unfiled threads. -/
+    def landing (tree : Tree) : Option String := tree.defaultFolder.filter (ids tree.folders).contains
+
+    /-- The directory of a thread: Root when the user put it there, then its folder, and the directory of
+    the unfiled threads otherwise. -/
+    def place (tree : Tree) (thread : String) : Option String :=
+      if tree.threads.contains thread then none else (holder tree.folders thread).or (landing tree)
+
+    theorem holder_root (folders : List Folder) (thread : String) :
+        holder folders thread = none ↔ thread ∉ filed folders := by
+      simp [holder, filed]
+
+    theorem find_row (list : List Row) (row : Row) (thread : String) (hr : row ∈ list)
+        (hi : (list.map fun row => row.id).Nodup) (ht : (list.flatMap fun row => row.threads).Nodup) :
+        (((list.find? fun row => row.threads.contains thread).map fun row => row.id) = some row.id)
+          ↔ thread ∈ row.threads := by
+      induction list with
+      | nil => simp at hr
+      | cons first rest ih =>
+        simp only [List.map_cons, List.nodup_cons, List.flatMap_cons, List.nodup_append, List.mem_flatMap] at hi ht
+        rw [List.find?_cons]
+        by_cases hc : thread ∈ first.threads
+        . simp only [List.contains_eq_mem, hc, decide_true, Option.map_some, Option.some.injEq]
+          rcases List.mem_cons.1 hr with rfl | hr
+          . simp [hc]
+          . constructor
+            . intro e; exact absurd (e ▸ List.mem_map_of_mem hr) hi.1
+            . intro h; exact absurd rfl (ht.2.2 _ hc _ ⟨row, hr, h⟩)
+        . simp only [List.contains_eq_mem, hc, decide_false]
+          rcases List.mem_cons.1 hr with rfl | hr
+          . simp only [hc, iff_false]
+            intro e
+            simp only [Option.map_eq_some_iff] at e
+            obtain ⟨other, ho, e⟩ := e
+            exact hi.1 (e ▸ List.mem_map_of_mem (List.mem_of_find?_eq_some ho))
+          . simpa using ih hr hi.2 ht.2.1
+
+    theorem holder_ids (folders : List Folder) (thread id : String) (h : holder folders thread = some id) :
+        id ∈ ids folders := by
+      simp only [holder, Option.map_eq_some_iff] at h
+      obtain ⟨row, hr, rfl⟩ := h
+      exact List.mem_map_of_mem (List.mem_of_find?_eq_some hr)
+
+    theorem holder_parent (q : Option String) (folders : List Folder) (thread : String) :
+        ((rows q folders).find? fun row => row.threads.contains thread).map (fun row => row.id)
+          = holder folders thread := by
+      have := congrArg (fun list => (list.find? fun row => row.2.contains thread).map Prod.fst) (rows_parent q none folders)
+      simpa [List.find?_map, Function.comp_def, holder] using this
+
+    theorem landing_valid (tree : Tree) (h : (problem tree).isSome = false) : landing tree = tree.defaultFolder := by
+      have := (tree_valid tree h).2.2
+      unfold landing
+      cases e : tree.defaultFolder with
+      | none => rfl
+      | some id => simp [Option.filter, this id e]
+
+    /-- The unfiled threads are always in a directory that exists: in their folder, or in Root without it. -/
+    theorem landing_spec (tree : Tree) :
+        landing tree = match tree.defaultFolder with
+          | some id => if (ids tree.folders).contains id then some id else none
+          | none => none := by
+      unfold landing
+      cases tree.defaultFolder with
+      | none => rfl
+      | some id => simp only [Option.filter]
+
+    /-- Exactly those threads leave that were shown in the deleted folder or in a folder in it. -/
+    theorem delete_leaving (tree : Tree) (id : String) (live : List String) :
+        (problem tree).isSome = true ∨ (deleteFolder tree id).toOption.all (fun deleted =>
+          leaving tree deleted live = live.filter fun thread =>
+            (place tree thread).any fun folder => (pathTo folder tree.folders).contains id) = true := by
+      cases hv : (problem tree).isSome with
+      | true => left; rfl
+      | false =>
+        right
+        obtain ⟨hf, hs, hd⟩ := tree_valid tree hv
+        have hn := (valid_spec tree.folders (by simp [hf])).1
+        unfold deleteFolder
+        cases hg : find id tree.folders with
+        | none => rfl
+        | some gone =>
+          have through := pathTo_through id tree.folders gone hn hg
+          simp only [Except.toOption, Option.all_some, leaving]
+          apply decide_eq_true
+          apply List.filter_congr
+          intro thread _
+          have perm := delete_stored tree id gone hv hg
+          unfold stored at hs ⊢
+          by_cases h1 : thread ∈ tree.threads
+          . have : thread ∉ filed [gone] := fun h =>
+              (List.nodup_append.1 hs).2.2 _ h1 _ (perm.mem_iff.2 (List.mem_append_right _ h)) rfl
+            simp [place, h1, this]
+          . cases hh : holder tree.folders thread with
+            | none =>
+              have h2 := (holder_root _ _).1 hh
+              have : thread ∉ filed [gone] := fun h => h2 (perm.mem_iff.2 (List.mem_append_right _ h))
+              simp only [place, List.contains_eq_mem, h1, hh, landing_valid tree hv, this, List.mem_append, h2]
+              cases e : tree.defaultFolder with
+              | none => simp
+              | some folder => simp [through folder (hd folder e)]
+            | some folder =>
+              have known := holder_ids _ _ _ hh
+              have h2 : thread ∈ filed tree.folders := by
+                by_cases h : thread ∈ filed tree.folders
+                . exact h
+                . rw [(holder_root _ _).2 h] at hh; simp at hh
+              have : thread ∈ filed [gone] ↔ folder ∈ ids [gone] := by
+                have hr := hh
+                simp only [holder, Option.map_eq_some_iff] at hr
+                obtain ⟨row, hr, e⟩ := hr
+                have hm := List.mem_of_find?_eq_some hr
+                have ht : thread ∈ row.threads := by simpa using List.find?_some hr
+                have kept := remove_filter id none tree.folders gone hn hg
+                constructor
+                . intro h
+                  by_cases ho : folder ∈ ids [gone]
+                  . exact ho
+                  . have : thread ∈ filed (remove id tree.folders) := by
+                      apply mem_filed none _ row _ _ ht
+                      rw [kept, List.mem_filter]
+                      exact ⟨hm, by simpa [e] using ho⟩
+                    have once := perm.nodup_iff.1 (List.nodup_append.1 hs).2.1
+                    exact absurd rfl ((List.nodup_append.1 once).2.2 _ this _ h)
+                . intro ho
+                  rcases List.mem_append.1 (perm.mem_iff.1 h2) with h | h
+                  . simp only [filed, List.mem_flatMap] at h
+                    obtain ⟨other, hother, hot⟩ := h
+                    rw [kept, List.mem_filter] at hother
+                    have := (find_row (rows none tree.folders) other thread hother.1 hn (List.nodup_append.1 hs).2.1).2 hot
+                    have same : other.id = folder := by
+                      have h := this.symm.trans hh
+                      simpa using h
+                    rw [same] at hother
+                    simp [ho] at hother
+                  . exact h
+              simp [place, h1, hh, h2, this, through folder known]
+
+    theorem file_count (thread other : String) (target : Option String) (folders : List Folder) :
+        (filed (file thread target folders)).count other
+          = if other = thread then (target.map fun id => (ids folders).count id).getD 0
+            else (filed folders).count other := by
+      induction folders using forest with
+      | nil => cases target <;> simp [file, filed_nil, ids_nil]
+      | cons id title threads folders rest ih1 ih2 =>
+        simp only [file, filed_cons, List.count_append, ih1, ih2, ids_cons, List.count_cons]
+        by_cases e : other = thread
+        . subst e
+          have gone : (threads.filter fun t => !decide (t = other)).count other = 0 := by simp [List.count_eq_zero]
+          cases target with
+          | none => simpa using gone
+          | some target =>
+            by_cases h : target = id
+            . subst h; simp [gone]; omega
+            . simp [h, Ne.symm h, gone]
+        . have same : (threads.filter fun t => t ≠ thread).count other = threads.count other := by
+            rw [List.count_filter]; simpa using e
+          simp only [e, ite_false]
+          split
+          . simp only [List.count_cons, same]; simp [Ne.symm e]
+          . simp only [same]
+
+    theorem file_height (thread : String) (target : Option String) (folders : List Folder) :
+        height (file thread target folders) = height folders := by
+      induction folders using forest with
+      | nil => simp [file]
+      | cons id title threads folders rest ih1 ih2 => simp [file, height, ih1, ih2]
+
+    /-- Afterwards the target holds the thread, once, and no other directory names it. The tree can still be
+    stored. -/
+    theorem thread_exclusive (tree : Tree) (thread : String) (target : Option String) :
+        (problem tree).isSome = true ∨ (moveThread tree thread target).toOption.all (fun after =>
+          (problem after).isNone && place after thread = target
+            && after.threads.count thread = (if target = none then 1 else 0)
+            && (rows none after.folders).map (fun row => (row.id, row.threads.count thread))
+              = (ids tree.folders).map fun id => (id, if target = some id then 1 else 0)) = true := by
+      cases hv : (problem tree).isSome with
+      | true => left; rfl
+      | false =>
+        right
+        obtain ⟨hf, hs, hd⟩ := tree_valid tree hv
+        have hn := (valid_spec tree.folders (by simp [hf])).1
+        unfold moveThread
+        cases hu : unknown target tree.folders with
+        | some => rfl
+        | none =>
+          have known := unknown_none _ _ hu
+          have counts : (rows none (file thread target tree.folders)).map (fun row => (row.id, row.threads.count thread))
+              = (ids tree.folders).map fun id => (id, if target = some id then 1 else 0) := by
+            simp only [file_rows, ids, List.map_map]
+            apply List.map_congr_left
+            intro row _
+            have : (row.threads.filter fun t => t ≠ thread).count thread = 0 := by simp [List.count_eq_zero]
+            simp only [Function.comp_apply, List.count_append, this]
+            split <;> simp
+          have hids : ids (file thread target tree.folders) = ids tree.folders := by
+            simp [ids, file_rows, Function.comp_def]
+          have gone : (tree.threads.filter fun t => !decide (t = thread)).count thread = 0 := by
+            simp [List.count_eq_zero]
+          have own : (if target = none then thread :: tree.threads.filter (fun t => t ≠ thread)
+              else tree.threads.filter fun t => t ≠ thread).count thread = if target = none then 1 else 0 := by
+            split <;> simp [gone]
+          have nodup : (stored ⟨if target = none then thread :: tree.threads.filter (fun t => t ≠ thread)
+              else tree.threads.filter fun t => t ≠ thread, file thread target tree.folders, tree.defaultFolder⟩).Nodup := by
+            rw [List.nodup_iff_count]
+            intro other
+            have before := List.nodup_iff_count.1 hs other
+            simp only [stored, List.count_append] at before ⊢
+            rw [file_count]
+            by_cases e : other = thread
+            . subst e
+              rw [own]
+              cases target with
+              | none => simp
+              | some id => simpa using List.nodup_iff_count.1 hn id
+            . have same : (tree.threads.filter fun t => t ≠ thread).count other = tree.threads.count other := by
+                rw [List.count_filter]; simpa using e
+              simp only [e, ite_false]
+              split
+              . rw [List.count_cons, same]; simp [Ne.symm e]; omega
+              . rw [same]; omega
+          have valid : problem ⟨if target = none then thread :: tree.threads.filter (fun t => t ≠ thread)
+              else tree.threads.filter fun t => t ≠ thread, file thread target tree.folders, tree.defaultFolder⟩ = none := by
+            apply tree_stored _ _ nodup
+            . intro id e; simp only [hids]; exact hd id e
+            . have before := folderProblem_none_iff tree.folders
+              rw [hf] at before
+              simp only [Option.isNone_none, Bool.true_eq, Bool.and_eq_true] at before
+              rw [← Option.isNone_iff_eq_none, folderProblem_none_iff, hids, file_height]
+              have titles : (rows none (file thread target tree.folders)).all (fun row => !isBlank row.title)
+                  = (rows none tree.folders).all fun row => !isBlank row.title := by
+                simp [file_rows, List.all_map, Function.comp_def]
+              simp only [titles, before.1.1, before.2, Bool.true_and, Bool.and_true, decide_eq_true_eq]
+              simp only [stored] at nodup
+              exact (List.nodup_append.1 nodup).2.1
+          have placed : place ⟨if target = none then thread :: tree.threads.filter (fun t => t ≠ thread)
+              else tree.threads.filter fun t => t ≠ thread, file thread target tree.folders, tree.defaultFolder⟩ thread
+                = target := by
+            cases target with
+            | none => simp [place]
+            | some id =>
+              have hm : id ∈ ids tree.folders := known id rfl
+              simp only [ids, List.mem_map] at hm
+              obtain ⟨row, hr, e⟩ := hm
+              have hr' : (⟨row.id, row.title, row.parent, thread :: row.threads.filter fun t => t ≠ thread⟩ : Row)
+                  ∈ rows none (file thread (some id) tree.folders) := by
+                rw [file_rows, List.mem_map]
+                exact ⟨row, hr, by simp [e]⟩
+              simp only [stored, reduceCtorEq, ite_false] at nodup
+              have := (find_row _ _ thread hr' (by rw [← hids] at hn; exact hn) (List.nodup_append.1 nodup).2.1).2
+                (by simp)
+              simp only [e] at this
+              have hh : holder (file thread (some id) tree.folders) thread = some id := this
+              simp [place, hh]
+          simp only [Except.toOption, Option.all_some, valid, placed, own, counts, Option.isNone_none, decide_true,
+            Bool.and_self]
 
     /-- Every other thread and every folder stay where they are. -/
-    theorem thread_keeps (folders : List Folder) (thread : String) (target : Option String) :
-        (match moveThread folders thread target with
-          | .ok after => target.all (ids folders).contains
-              && (rows none after).map (fun row => { row with threads := row.threads.filter fun t => t ≠ thread })
-                = (rows none folders).map fun row =>
+    theorem thread_keeps (tree : Tree) (thread : String) (target : Option String) :
+        (match moveThread tree thread target with
+          | .ok after => target.all (ids tree.folders).contains
+              && after.defaultFolder = tree.defaultFolder
+              && after.threads.filter (fun t => t ≠ thread) = tree.threads.filter (fun t => t ≠ thread)
+              && (rows none after.folders).map (fun row => { row with threads := row.threads.filter fun t => t ≠ thread })
+                = (rows none tree.folders).map fun row =>
                   { row with threads := row.threads.filter fun t => t ≠ thread }
-          | .error reason => target.any fun id => !(ids folders).contains id && reason = .unknownFolder id)
+          | .error reason => target.any fun id => !(ids tree.folders).contains id && reason = .unknownFolder id)
           = true := by
       unfold moveThread
-      cases hu : unknown target folders with
+      cases hu : unknown target tree.folders with
       | some =>
         cases target with
         | none => simp [unknown] at hu
@@ -1267,14 +1725,201 @@ leanfran::lean! {
       | none =>
         have ht := unknown_none _ _ hu
         simp only [Bool.and_eq_true, decide_eq_true_eq, file_rows, List.map_map]
-        constructor
+        refine ⟨⟨⟨?_, trivial⟩, ?_⟩, ?_⟩
         . cases target with
           | none => rfl
           | some target => simpa using ht target rfl
+        . split <;> simp [List.filter_filter]
         . apply List.map_congr_left
           intro row _
           simp only [Function.comp_apply, List.filter_append, List.filter_filter, Bool.and_self]
           split <;> simp
+
+    /-! Levels. -/
+
+    /-- A new level is refused without an id, with an id that is taken, and when the folders do not fit
+    below it. Otherwise one folder holds everything that was in Root. -/
+    theorem wrap_spec (tree : Tree) (id : String) :
+        (problem tree).isSome = true ∨ wrapInbox tree id
+          = if id = "" then .error .missingId
+            else if (ids tree.folders).contains id then .error (.duplicateId id)
+            else if 7 ≤ height tree.folders then .error .tooDeep
+            else .ok ⟨[], [⟨id, "Inbox", tree.threads, tree.folders⟩], some (tree.defaultFolder.getD id)⟩ := by
+      cases hv : (problem tree).isSome with
+      | true => left; rfl
+      | false =>
+        right
+        obtain ⟨hf, hs, hd⟩ := tree_valid tree hv
+        have before := folderProblem_none_iff tree.folders
+        rw [hf] at before
+        simp only [Option.isNone_none, Bool.true_eq, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true',
+          List.contains_eq_mem, decide_eq_false_iff_not, List.all_eq_true] at before
+        obtain ⟨⟨⟨⟨blank, hn⟩, titles⟩, -⟩, depth⟩ := before
+        have or (id : String) : tree.defaultFolder.or (some id) = some (tree.defaultFolder.getD id) := by
+          cases tree.defaultFolder <;> rfl
+        have hids : ids [⟨id, "Inbox", tree.threads, tree.folders⟩] = id :: ids tree.folders := by
+          simp [ids_cons, ids_nil]
+        have hfiled : filed [⟨id, "Inbox", tree.threads, tree.folders⟩] = stored tree := by
+          simp [filed_cons, filed_nil, stored]
+        have hheight : height [⟨id, "Inbox", tree.threads, tree.folders⟩] = height tree.folders + 1 := by
+          simp [height]
+        have named : ((rows none [⟨id, "Inbox", tree.threads, tree.folders⟩]).find? fun row => isBlank row.title)
+            = none := by
+          rw [List.find?_eq_none]
+          intro row hr
+          simp only [rows, List.append_nil, List.mem_cons] at hr
+          rcases hr with rfl | hr
+          . simp [isBlank]
+          . have hm : (row.title) ∈ (rows none tree.folders).map fun row => row.title := by
+              rw [← rows_titles (some id)]; exact List.mem_map_of_mem hr
+            obtain ⟨other, ho, e⟩ := List.mem_map.1 hm
+            simpa [e] using titles other ho
+        unfold wrapInbox problem folderProblem
+        simp only [hids, hfiled, hheight, named, or]
+        by_cases h1 : id = ""
+        . simp [h1]
+        . by_cases h2 : id ∈ ids tree.folders
+          . simp [h1, h2, repeated, Ne.symm h1, blank]
+          . have h3 := (repeated_none _).2 hn
+            have h4 := (repeated_none _).2 hs
+            have known : tree.defaultFolder.getD id = id ∨ tree.defaultFolder.getD id ∈ ids tree.folders := by
+              cases e : tree.defaultFolder with
+              | none => exact .inl rfl
+              | some folder => exact .inr (hd folder e)
+            by_cases h5 : 7 ≤ height tree.folders
+            . simp [h1, h2, h3, h4, repeated, Ne.symm h1, blank, maxLevels, h5]
+            . have h6 : ¬ 8 ≤ height tree.folders + 1 := by omega
+              have h7 : repeated (stored ⟨[], [⟨id, "Inbox", tree.threads, tree.folders⟩],
+                  some (tree.defaultFolder.getD id)⟩) = none := by
+                simp only [stored, hfiled, List.nil_append]; exact h4
+              simp [h1, h2, h3, h4, repeated, Ne.symm h1, blank, maxLevels, h5, h6, h7, unknown, hids, known]
+
+    /-- What Root showed is in the new folder afterwards, and every other thread stays where it is. -/
+    theorem wrap_place (tree : Tree) (id thread : String) :
+        (problem tree).isSome = true ∨ (wrapInbox tree id).toOption.all (fun after =>
+          (problem after).isNone && place after thread = some ((place tree thread).getD id)) = true := by
+      cases hv : (problem tree).isSome with
+      | true => left; rfl
+      | false =>
+        right
+        unfold wrapInbox
+        dsimp only
+        cases hp : problem ⟨[], [⟨id, "Inbox", tree.threads, tree.folders⟩], tree.defaultFolder.or (some id)⟩ with
+        | some => rfl
+        | none =>
+          have hl := landing_valid _ (show (problem _).isSome = false by rw [hp]; rfl)
+          have hl' := landing_valid tree hv
+          simp only [Except.toOption, Option.all_some, hp, Option.isNone_none, Bool.true_and, decide_eq_true_eq]
+          simp only [place, hl, hl']
+          have hh : holder [⟨id, "Inbox", tree.threads, tree.folders⟩] thread
+              = if thread ∈ tree.threads then some id else holder tree.folders thread := by
+            rw [← holder_parent (some id) tree.folders]
+            simp only [holder, rows, List.append_nil, List.find?_cons]
+            by_cases h : thread ∈ tree.threads <;> simp [h]
+          rw [hh]
+          by_cases h : thread ∈ tree.threads
+          . simp [h]
+          . cases holder tree.folders thread with
+            | some => simp [h]
+            | none => cases tree.defaultFolder <;> simp [h]
+
+    /-- Taking the new level away again gives the same tree. -/
+    theorem unwrap_wrap (tree : Tree) (id : String) :
+        (problem tree).isSome = true ∨
+          match wrapInbox tree id with
+          | .ok after => unwrapTop after = some tree
+          | .error _ => True := by
+      cases hv : (problem tree).isSome with
+      | true => left; rfl
+      | false =>
+        right
+        have spec := (wrap_spec tree id).resolve_left (by simp [hv])
+        have hd := (tree_valid tree hv).2.2
+        rw [spec]
+        by_cases h1 : id = ""
+        . simp [h1]
+        . by_cases h : (ids tree.folders).contains id = true
+          . simp only [h1, h, ite_true, ite_false]
+          . by_cases h2 : 7 ≤ height tree.folders
+            . simp only [h1, h, h2, Bool.false_eq_true, ite_true, ite_false]
+            . simp only [h1, h, h2, Bool.false_eq_true, ite_false, unwrapTop, Option.some.injEq]
+              obtain ⟨threads, folders, folder⟩ := tree
+              cases folder with
+              | none => simp
+              | some folder =>
+                have : folder ≠ id := by rintro rfl; exact h (by simpa using hd folder rfl)
+                simp [this]
+
+    /-- Only a single folder without threads beside it goes, and only what it showed itself moves. -/
+    theorem unwrap_spec (tree : Tree) (thread : String) :
+        (problem tree).isSome = true ∨
+          (match unwrapTop tree, tree.folders with
+            | some after, [top] => tree.threads = [] && (problem after).isNone
+                && place after thread = (place tree thread).filter fun folder => folder ≠ top.id
+            | some _, _ => false
+            | none, folders => !tree.threads.isEmpty || folders.length ≠ 1) = true := by
+      cases hv : (problem tree).isSome with
+      | true => left; rfl
+      | false =>
+        right
+        obtain ⟨hf, hs, hd⟩ := tree_valid tree hv
+        have hl := landing_valid tree hv
+        obtain ⟨threads, folders, folder⟩ := tree
+        cases threads with
+        | cons => simp [unwrapTop]
+        | nil =>
+          match folders with
+          | [] => simp [unwrapTop]
+          | _ :: _ :: _ => simp [unwrapTop]
+          | [⟨id, title, threads, below⟩] =>
+            simp only [ids_cons, ids_nil, List.append_nil, List.mem_cons] at hd
+            have valid := folderProblem_none_iff [⟨id, title, threads, below⟩]
+            rw [hf] at valid
+            simp only [Option.isNone_none, Bool.true_eq, Bool.and_eq_true, decide_eq_true_eq, ids_cons, ids_nil,
+              List.append_nil, List.nodup_cons, height] at valid
+            have hn := valid.1.1.1.2
+            have hs' : (threads ++ filed below).Nodup := by simpa [stored, filed_cons, filed_nil] using hs
+            have low : folderProblem below = none := by
+              have before := folderProblem_none_iff below
+              rw [← Option.isNone_iff_eq_none, before]
+              have titles : (rows none below).all (fun row => !isBlank row.title) = true := by
+                have h := valid.1.1.2
+                simp only [rows, List.append_nil, List.all_cons, Bool.and_eq_true] at h
+                have : ((rows (some id) below).map fun row => row.title).all (fun title => !isBlank title) = true := by
+                  simpa [List.all_map, Function.comp_def] using h.2
+                rw [rows_titles (some id)] at this
+                simpa [List.all_map, Function.comp_def] using this
+              have blank : (ids below).contains "" = false := by
+                have h := valid.1.1.1.1
+                simp only [Bool.not_eq_true', List.contains_eq_mem, List.mem_cons, decide_eq_false_iff_not, not_or] at h
+                simpa using h.2
+              have depth : height below < 8 := by omega
+              simp only [titles, blank, hn.2, (List.nodup_append.1 hs').2.1, depth, decide_true, Bool.not_false, Bool.and_self]
+            have after : problem ⟨threads, below, if folder = some id then none else folder⟩ = none := by
+              refine tree_stored ⟨threads, below, _⟩ low hs' ?_
+              intro i e
+              simp only at e
+              split at e
+              . simp at e
+              . next h => exact (hd i e).resolve_left fun h' => h (h' ▸ e)
+            have hl' := landing_valid _ (show (problem _).isSome = false by rw [after]; rfl)
+            have hh : holder [⟨id, title, threads, below⟩] thread
+                = if thread ∈ threads then some id else holder below thread := by
+              rw [← holder_parent (some id) below]
+              simp only [holder, rows, List.append_nil, List.find?_cons]
+              by_cases h : thread ∈ threads <;> simp [h]
+            simp only [unwrapTop, after, Option.isNone_none, decide_true, Bool.true_and, decide_eq_true_eq, place, hl,
+              hl', hh]
+            by_cases h : thread ∈ threads
+            . simp [h, Option.filter]
+            . cases hb : holder below thread with
+              | some other =>
+                have : other ≠ id := fun e => hn.1 (e ▸ holder_ids _ _ _ hb)
+                simp [h, Option.filter, this]
+              | none =>
+                cases folder with
+                | none => simp [h]
+                | some folder => by_cases e : folder = id <;> simp [h, e, Option.filter]
 
     /-! Order. -/
 
@@ -1400,12 +2045,12 @@ leanfran::lean! {
 
     /-- The folder swaps with its neighbor in its directory, and nothing else changes. -/
     theorem reorder_spec (folders : List Folder) (id : String) (down : Bool) :
-        (problem folders).isSome = true ∨
+        (folderProblem folders).isSome = true ∨
           (match reorderFolder folders id down with
             | .ok after => (ids folders).contains id && decide ((rows none after).Perm (rows none folders))
                 && (directories folders).all fun p => siblings after p = exchange id down (siblings folders p)
             | .error reason => !(ids folders).contains id && reason = .unknownFolder id) = true := by
-      cases hv : (problem folders).isSome with
+      cases hv : (folderProblem folders).isSome with
       | true => left; rfl
       | false =>
         right
@@ -1419,7 +2064,7 @@ leanfran::lean! {
 
     /-- What the columns show: the folders, and the threads of all hosts in their live order. -/
     structure Filer where
-      folders : List Folder
+      tree : Tree
       threads : List String
       deriving Repr
 
@@ -1429,12 +2074,18 @@ leanfran::lean! {
       threads : List String
       deriving Repr
 
-    /-- Root holds every thread that is in no folder. -/
+    /-- Root shows the threads that the user put there, and the unfiled ones without a folder for them. -/
     def root (filer : Filer) : Directory :=
-      ⟨none, filer.folders, filer.threads.filter fun thread => !(filed filer.folders).contains thread⟩
+      let places := stored filer.tree
+      let isLanding := (landing filer.tree).isNone
+      ⟨none, filer.tree.folders, filer.threads.filter fun thread =>
+        filer.tree.threads.contains thread || (isLanding && !places.contains thread)⟩
 
     def enter (filer : Filer) (folder : Folder) : Directory :=
-      ⟨some folder.id, folder.folders, filer.threads.filter folder.threads.contains⟩
+      let places := stored filer.tree
+      let isLanding := landing filer.tree = some folder.id
+      ⟨some folder.id, folder.folders, filer.threads.filter fun thread =>
+        folder.threads.contains thread || (isLanding && !places.contains thread)⟩
 
     /-- The folder that a selection means. -/
     def chosen (now : Directory) (selection : Option String) : Option Folder :=
@@ -1545,6 +2196,11 @@ leanfran::lean! {
       | .parent => ({ here with focus := here.focus - 1, onThread := false }, none)
       | .child => ({ here with focus := focusOf now (here.focus + 1), onThread := false }, none)
 
+    /-- The selection at the start: the folder of the unfiled threads, as far as the columns reach. -/
+    def initialCursor (tree : Tree) (levels : Nat) : Cursor :=
+      let path := ((tree.defaultFolder.map fun id => pathTo id tree.folders).getD []).take (levels - 1)
+      ⟨path, path.length, false⟩
+
     /-- All folders with what is in them. -/
     def every : List Folder → List Folder
       | [] => []
@@ -1627,61 +2283,55 @@ leanfran::lean! {
             (by simp; rintro rfl; exact hir hm) (fun i hi e => by simp at e; exact hbr _ hi _ hm e.symm)]
           simp [hf _ (.inr (.inr hm))]
 
-    theorem find_row (list : List Row) (row : Row) (thread : String) (hr : row ∈ list)
-        (hi : (list.map fun row => row.id).Nodup) (ht : (list.flatMap fun row => row.threads).Nodup) :
-        (((list.find? fun row => row.threads.contains thread).map fun row => row.id) = some row.id)
-          ↔ thread ∈ row.threads := by
-      induction list with
-      | nil => simp at hr
-      | cons first rest ih =>
-        simp only [List.map_cons, List.nodup_cons, List.flatMap_cons, List.nodup_append, List.mem_flatMap] at hi ht
-        rw [List.find?_cons]
-        by_cases hc : thread ∈ first.threads
-        . simp only [List.contains_eq_mem, hc, decide_true, Option.map_some, Option.some.injEq]
-          rcases List.mem_cons.1 hr with rfl | hr
-          . simp [hc]
-          . constructor
-            . intro e; exact absurd (e ▸ List.mem_map_of_mem hr) hi.1
-            . intro h; exact absurd rfl (ht.2.2 _ hc _ ⟨row, hr, h⟩)
-        . simp only [List.contains_eq_mem, hc, decide_false]
-          rcases List.mem_cons.1 hr with rfl | hr
-          . simp only [hc, iff_false]
-            intro e
-            simp only [Option.map_eq_some_iff] at e
-            obtain ⟨other, ho, e⟩ := e
-            exact hi.1 (e ▸ List.mem_map_of_mem (List.mem_of_find?_eq_some ho))
-          . simpa using ih hr hi.2 ht.2.1
-
-    theorem holder_root (folders : List Folder) (thread : String) :
-        holder folders thread = none ↔ thread ∉ filed folders := by
-      simp [holder, filed]
-
     /-- A directory of the stored tree. -/
     def Stored (filer : Filer) (now : Directory) : Prop :=
-      (now.folders.map fun folder => folder.id) = siblings filer.folders now.id
-        ∧ now.threads = filer.threads.filter (fun thread => holder filer.folders thread = now.id)
-        ∧ ∀ folder ∈ now.folders, folder ∈ every filer.folders
+      (now.folders.map fun folder => folder.id) = siblings filer.tree.folders now.id
+        ∧ now.threads = filer.threads.filter (fun thread => place filer.tree thread = now.id)
+        ∧ ∀ folder ∈ now.folders, folder ∈ every filer.tree.folders
 
     theorem stored_root (filer : Filer) : Stored filer (root filer) := by
       refine ⟨(within_top none _ (by simp)).symm, ?_, every_top _⟩
       apply List.filter_congr
       intro thread _
-      by_cases h : thread ∈ filed filer.folders
-      . have := mt (holder_root filer.folders thread).1 (not_not_intro h)
-        simp [root, h, this]
-      . simp [root, h, (holder_root filer.folders thread).2 h]
+      by_cases h1 : thread ∈ filer.tree.threads
+      . simp [root, place, h1]
+      . by_cases h2 : thread ∈ filed filer.tree.folders
+        . have := mt (holder_root filer.tree.folders thread).1 (not_not_intro h2)
+          cases hh : holder filer.tree.folders thread with
+          | none => exact absurd hh this
+          | some => simp [root, place, stored, h1, h2, hh]
+        . have := (holder_root filer.tree.folders thread).2 h2
+          cases hl : landing filer.tree <;> simp [root, place, stored, h1, h2, this, hl]
 
-    theorem stored_enter (filer : Filer) (folder : Folder) (h : folder ∈ every filer.folders)
-        (hi : (ids filer.folders).Nodup) (ht : (filed filer.folders).Nodup) :
-        Stored filer (enter filer folder) := by
+    theorem stored_enter (filer : Filer) (folder : Folder) (h : folder ∈ every filer.tree.folders)
+        (hv : (problem filer.tree).isSome = false) : Stored filer (enter filer folder) := by
+      obtain ⟨hf, hs, -⟩ := tree_valid _ hv
+      have hi := (valid_spec _ (show (folderProblem filer.tree.folders).isSome = false by simp [hf])).1
+      have ht := (List.nodup_append.1 hs).2.1
       refine ⟨(every_within none _ _ h hi (by simp)).symm, ?_, every_inside _ _ h⟩
       apply List.filter_congr
       intro thread _
       obtain ⟨row, hr, e, et⟩ := every_row none _ _ h
-      have := find_row (rows none filer.folders) row thread hr hi ht
-      rw [e, et] at this
+      have held := find_row (rows none filer.tree.folders) row thread hr hi ht
+      rw [e, et] at held
+      change holder filer.tree.folders thread = some folder.id ↔ _ at held
       rw [Bool.eq_iff_iff]
-      simpa [holder, enter] using this.symm
+      by_cases h1 : thread ∈ filer.tree.threads
+      . have : thread ∉ folder.threads := fun h =>
+          (List.nodup_append.1 hs).2.2 _ h1 _ (mem_filed none _ row hr _ (et ▸ h)) rfl
+        simp [enter, place, stored, h1, this]
+      . by_cases h2 : thread ∈ filed filer.tree.folders
+        . have := mt (holder_root filer.tree.folders thread).1 (not_not_intro h2)
+          cases hh : holder filer.tree.folders thread with
+          | none => exact absurd hh this
+          | some other =>
+            rw [hh] at held
+            simp only [enter, place, stored, h1, h2, hh, ← held, List.contains_eq_mem, List.mem_append, or_true,
+              decide_true, Bool.not_true, Bool.and_false, Bool.or_false, decide_eq_true_eq, decide_false,
+              Bool.false_eq_true, ite_false, Option.some_or]
+        . have hn := (holder_root filer.tree.folders thread).2 h2
+          have : thread ∉ folder.threads := fun h => h2 (mem_filed none _ row hr _ (et ▸ h))
+          simp [enter, place, stored, h1, h2, hn, this]
 
     theorem chosen_some {now : Directory} {selection : Option String} {folder : Folder}
         (h : chosen now selection = some folder) : selection = some folder.id ∧ folder ∈ now.folders :=
@@ -1697,12 +2347,12 @@ leanfran::lean! {
         exact absurd rfl (hc folder h)
       | some other => exact ⟨other, rfl, by simpa using (chosen_some hc).1.symm⟩
 
-    theorem walk_contents (filer : Filer) (hi : (ids filer.folders).Nodup) (ht : (filed filer.folders).Nodup)
+    theorem walk_contents (filer : Filer) (hv : (problem filer.tree).isSome = false)
         (level : Nat) (now : Option Directory) (path : List String) (hs : ∀ d, now = some d → Stored filer d) :
         ∀ column ∈ walk filer level now path,
           if column.isOpen then
-            column.folders = siblings filer.folders column.directory
-              ∧ column.threads = filer.threads.filter fun thread => holder filer.folders thread = column.directory
+            column.folders = siblings filer.tree.folders column.directory
+              ∧ column.threads = filer.threads.filter fun thread => place filer.tree thread = column.directory
           else column = ⟨column.level, false, none, [], [], none⟩ := by
       induction level generalizing now path with
       | zero => simp [walk]
@@ -1718,31 +2368,117 @@ leanfran::lean! {
           intro d hd
           simp only [Option.map_eq_some_iff] at hd
           obtain ⟨folder, hf, rfl⟩ := hd
-          exact stored_enter filer folder (h3 _ (chosen_some hf).2) hi ht
+          exact stored_enter filer folder (h3 _ (chosen_some hf).2) hv
 
-    /-- An open column shows exactly the folders and threads of its directory, in their order. A thread
-    has one directory, so that no two directories show it. -/
+    /-- An open column shows exactly the folders and threads of its directory, in their order. -/
     theorem columns_contents (filer : Filer) (levels : Nat) (path : List String) :
-        (problem filer.folders).isSome = true ∨ (columns filer levels path).all (fun column =>
+        (problem filer.tree).isSome = true ∨ (columns filer levels path).all (fun column =>
           if column.isOpen then
-            column.folders = siblings filer.folders column.directory
-              && column.threads = filer.threads.filter fun thread =>
-                holder filer.folders thread = column.directory
+            column.folders = siblings filer.tree.folders column.directory
+              && column.threads = filer.threads.filter fun thread => place filer.tree thread = column.directory
           else column = ⟨column.level, false, none, [], [], none⟩) = true := by
-      cases hv : (problem filer.folders).isSome with
+      cases hv : (problem filer.tree).isSome with
       | true => left; rfl
       | false =>
         right
-        have valid := valid_spec _ hv
         rw [List.all_eq_true]
         intro column hc
-        have := walk_contents filer valid.1 valid.2.1 levels _ path
+        have := walk_contents filer hv levels _ path
           (by intro d hd; simp at hd; subst hd; exact stored_root filer) column hc
         by_cases ho : column.isOpen = true
         . simp only [ho, ite_true] at this ⊢
           simp [← this.1, ← this.2]
         . simp only [ho, Bool.false_eq_true, ite_false] at this ⊢
           exact decide_eq_true this
+
+    theorem walk_none_threads (filer : Filer) (level : Nat) (path : List String) :
+        (walk filer level none path).flatMap (fun column => column.threads) = [] := by
+      induction level generalizing path with
+      | zero => simp [walk]
+      | succ level ih => simp only [walk, List.flatMap_cons, ih, List.append_nil]
+
+    theorem ids_in (folders : List Folder) (folder : Folder) (h : folder ∈ folders) :
+        folder.id ∈ ids folders ∧ (ids folder.folders).Sublist (ids folders)
+          ∧ ((ids folders).Nodup → folder.id ∉ ids folder.folders) := by
+      induction folders with
+      | nil => simp at h
+      | cons first rest ih =>
+        obtain ⟨id, title, threads, below⟩ := first
+        rw [ids_cons]
+        rcases List.mem_cons.1 h with rfl | h
+        . refine ⟨List.mem_cons_self, (List.sublist_append_left _ _).cons _, fun hn => ?_⟩
+          simp only [List.nodup_cons, List.mem_append, not_or] at hn
+          exact hn.1.1
+        . obtain ⟨h1, h2, h3⟩ := ih h
+          refine ⟨List.mem_cons_of_mem _ (List.mem_append_right _ h1),
+            (h2.trans (List.sublist_append_right _ _)).cons _, fun hn => ?_⟩
+          rw [List.nodup_cons, List.nodup_append] at hn
+          exact h3 hn.2.2.1
+
+    theorem walk_shows (filer : Filer) (hv : (problem filer.tree).isSome = false) (level : Nat) (now : Directory)
+        (path : List String) (hs : Stored filer now) :
+        ∀ thread ∈ (walk filer level (some now) path).flatMap (fun column => column.threads),
+          place filer.tree thread = now.id ∨ ∃ id ∈ ids now.folders, place filer.tree thread = some id := by
+      induction level generalizing now path with
+      | zero => simp [walk]
+      | succ level ih =>
+        intro thread h
+        simp only [walk, List.flatMap_cons, List.mem_append] at h
+        rcases h with h | h
+        . rw [hs.2.1, List.mem_filter] at h; exact .inl (by simpa using h.2)
+        . cases hc : chosen now path.head? with
+          | none => simp [hc, walk_none_threads] at h
+          | some folder =>
+            have hm := (chosen_some hc).2
+            obtain ⟨known, below, -⟩ := ids_in _ _ hm
+            simp only [hc, Option.map_some] at h
+            rcases ih _ _ (stored_enter filer folder (hs.2.2 _ hm) hv) thread h with h | ⟨id, hi, h⟩
+            . exact .inr ⟨folder.id, known, h⟩
+            . exact .inr ⟨id, below.subset hi, h⟩
+
+    theorem walk_once (filer : Filer) (hv : (problem filer.tree).isSome = false) (hn : filer.threads.Nodup)
+        (level : Nat) (now : Directory) (path : List String) (hs : Stored filer now) (hi : (ids now.folders).Nodup)
+        (ho : ∀ id ∈ ids now.folders, now.id ≠ some id) :
+        ((walk filer level (some now) path).flatMap fun column => column.threads).Nodup := by
+      induction level generalizing now path with
+      | zero => simp [walk]
+      | succ level ih =>
+        simp only [walk, List.flatMap_cons]
+        have own : now.threads.Nodup := by rw [hs.2.1]; exact hn.filter _
+        cases hc : chosen now path.head? with
+        | none => simpa [walk_none_threads] using own
+        | some folder =>
+          have hm := (chosen_some hc).2
+          obtain ⟨known, below, apart⟩ := ids_in _ _ hm
+          have he := stored_enter filer folder (hs.2.2 _ hm) hv
+          simp only [Option.map_some, List.nodup_append]
+          refine ⟨own, ih _ _ he (hi.sublist below) ?_, ?_⟩
+          . intro id h e
+            simp only [enter, Option.some.injEq] at e
+            exact apart hi (e ▸ h)
+          . intro a ha b hb e
+            subst e
+            rw [hs.2.1, List.mem_filter] at ha
+            have ha : place filer.tree a = now.id := by simpa using ha.2
+            rcases walk_shows filer hv _ _ _ he a hb with h | ⟨id, h', h⟩
+            . exact ho _ known (ha.symm.trans h)
+            . exact ho _ (below.subset h') (ha.symm.trans h)
+
+    /-- No thread shows twice, in one column or in two. -/
+    theorem columns_once (filer : Filer) (levels : Nat) (path : List String) :
+        (problem filer.tree).isSome = true ∨ (!decide filer.threads.Nodup
+          || decide ((columns filer levels path).flatMap fun column => column.threads).Nodup) = true := by
+      cases hv : (problem filer.tree).isSome with
+      | true => left; rfl
+      | false =>
+        right
+        by_cases hn : filer.threads.Nodup
+        . have hi := (valid_spec _ (show (folderProblem filer.tree.folders).isSome = false by
+            simp [(tree_valid _ hv).1])).1
+          have : ((columns filer levels path).flatMap fun column => column.threads).Nodup :=
+            walk_once filer hv hn levels (root filer) path (stored_root filer) hi (by simp [root])
+          simp [this]
+        . simp [hn]
 
     theorem walk_levels (filer : Filer) (level : Nat) (now : Option Directory) (path : List String) :
         (walk filer level now path).map (fun column => column.level) = (List.range' 1 level).reverse := by
@@ -1787,7 +2523,7 @@ leanfran::lean! {
     /-- The first column shows Root. Every other one shows the folder that is selected on its left, and
     nothing without one. -/
     theorem columns_follow (filer : Filer) (levels : Nat) (path : List String) :
-        follows none true (columns filer levels path) = true := 
+        follows none true (columns filer levels path) = true :=
       walk_follows filer levels (some (root filer)) path
 
     theorem walk_none (filer : Filer) (level : Nat) (path : List String) :
@@ -2173,18 +2909,6 @@ leanfran::lean! {
 
     /-! Reaching every folder. -/
 
-    theorem pathTo_nil (id : String) (folders : List Folder) : pathTo id folders = [] ↔ id ∉ ids folders := by
-      induction folders using forest with
-      | nil => simp [pathTo, ids_nil]
-      | cons other title threads below rest ih1 ih2 =>
-        simp only [pathTo, ids_cons, List.mem_cons, List.mem_append, not_or]
-        by_cases e : other = id
-        . simp [e]
-        . simp only [e, ite_false, Ne.symm e, not_false_eq_true, true_and]
-          split
-          . next h => simp [ih1.1 h, ih2]
-          . next h => simp [mt ih1.2 h]
-
     theorem pathTo_step (id : String) (folders : List Folder) (h : id ∈ ids folders) :
         ∃ folder ∈ folders, ∃ rest, pathTo id folders = folder.id :: rest
           ∧ (folder.id = id ∧ rest = [] ∨ rest = pathTo id folder.folders ∧ id ∈ ids folder.folders) := by
@@ -2262,17 +2986,18 @@ leanfran::lean! {
         rcases hr with ⟨e, rfl⟩ | ⟨rfl, hb⟩
         . obtain ⟨level, rfl⟩ : ∃ n, level = n + 1 := ⟨level - 1, by simp at hl; omega⟩
           simp [walk, enter, e]
-        . have := ih (enter filer folder) (hn.sublist (ids_below _ _ hm)) hb (by simpa [enter] using hl)
-          simp only [enter] at this ⊢
-          simp [this]
+        . have : (walk filer level (some (enter filer folder)) (pathTo id folder.folders)).any (fun column =>
+              column.isOpen && column.directory = some id) = true :=
+            ih (enter filer folder) (hn.sublist (ids_below _ _ hm)) hb (by simpa [enter] using hl)
+          rw [this, Bool.or_true]
 
     /-- With eight levels, the path of every stored folder opens it. This is why folders have a greatest
     depth: a deeper one could never show what it holds. -/
     theorem pathTo_opens (filer : Filer) :
-        (problem filer.folders).isSome = true ∨ (ids filer.folders).all (fun id =>
-          (columns filer 8 (pathTo id filer.folders)).any fun column =>
+        (folderProblem filer.tree.folders).isSome = true ∨ (ids filer.tree.folders).all (fun id =>
+          (columns filer 8 (pathTo id filer.tree.folders)).any fun column =>
             column.isOpen && column.directory = some id) = true := by
-      cases hv : (problem filer.folders).isSome with
+      cases hv : (folderProblem filer.tree.folders).isSome with
       | true => left; rfl
       | false =>
         right
@@ -2280,13 +3005,122 @@ leanfran::lean! {
         rw [List.all_eq_true]
         intro id hi
         exact walk_reaches filer id 8 (root filer) valid.1 hi
-          (Nat.lt_of_le_of_lt (pathTo_height id filer.folders) valid.2.2)
+          (Nat.lt_of_le_of_lt (pathTo_height id filer.tree.folders) valid.2.2)
+
+    theorem walk_start (filer : Filer) (level : Nat) (now : Directory) :
+        pathOf (walk filer (level + 1) (some now) []) = []
+          ∧ ((walk filer (level + 1) (some now) [])[0]?.any fun column =>
+            column.isOpen && column.directory = now.id) = true := by
+      constructor
+      . rw [walk]
+        simp only [List.head?_nil, chosen_none, Option.map_none]
+        simpa [pathOf] using walk_none_path filer level []
+      . simp [walk]
+
+    theorem walk_along (filer : Filer) (id : String) (level : Nat) (now : Directory)
+        (hn : (ids now.folders).Nodup) (hi : id ∈ ids now.folders) :
+        let path := (pathTo id now.folders).take level
+        pathOf (walk filer (level + 1) (some now) path) = path
+          ∧ ((walk filer (level + 1) (some now) path)[path.length]?.any fun column =>
+            column.isOpen && column.directory = path.getLast?.or now.id) = true := by
+      induction level generalizing now with
+      | zero => exact walk_start filer 0 now
+      | succ level ih =>
+        obtain ⟨folder, hm, rest, hp, hr⟩ := pathTo_step id now.folders hi
+        have hc := chosen_top _ _ hm hn
+        have below : pathOf (walk filer (level + 1) (some (enter filer folder)) (rest.take level)) = rest.take level
+            ∧ ((walk filer (level + 1) (some (enter filer folder)) (rest.take level))[(rest.take level).length]?.any
+              fun column => column.isOpen && column.directory = (rest.take level).getLast?.or (some folder.id)) = true := by
+          rcases hr with ⟨-, rfl⟩ | ⟨rfl, hb⟩
+          . simpa [enter] using walk_start filer level (enter filer folder)
+          . exact ih (enter filer folder) (hn.sublist (ids_below _ _ hm)) hb
+        dsimp only
+        rw [hp, List.take_succ_cons]
+        rw [walk]
+        simp only [List.head?_cons, hc, Option.map_some, List.tail_cons]
+        constructor
+        . simpa [pathOf] using below.1
+        . simp only [List.length_cons, List.getElem?_cons_succ]
+          rw [below.2.symm]
+          congr 1
+          funext column
+          cases h : rest.take level <;> simp [List.getLast?_cons]
+
+    theorem pathTo_last (id : String) (folders : List Folder) (h : id ∈ ids folders) :
+        (pathTo id folders).getLast? = some id := by
+      induction folders using forest with
+      | nil => simp [ids_nil] at h
+      | cons other title threads below rest ih1 ih2 =>
+        simp only [ids_cons, List.mem_cons, List.mem_append] at h
+        simp only [pathTo]
+        split
+        . next e => simp [e]
+        . next e =>
+          split
+          . next hp => exact ih2 ((h.resolve_left (Ne.symm e)).resolve_left fun hb => pathTo_known _ _ hb hp)
+          . next hp =>
+            have hb : id ∈ ids below := by
+              by_cases hb : id ∈ ids below
+              . exact hb
+              . exact absurd (pathTo_missing _ _ hb) hp
+            rw [List.getLast?_cons, ih1 hb]; rfl
+
+    /-- At the start the active column shows the folder of the unfiled threads, or the last folder on the
+    way to it that has a column. -/
+    theorem initial_opens (filer : Filer) (levels : Nat) :
+        (problem filer.tree).isSome = true ∨
+          (let cursor := initialCursor filer.tree (levels + 1)
+            let now := columns filer (levels + 1) cursor.path
+            let path := (filer.tree.defaultFolder.map fun id => pathTo id filer.tree.folders).getD []
+            cursor.path = path.take levels && !cursor.onThread && pathOf now = cursor.path
+              && focusOf now cursor.focus = cursor.focus
+              && now[cursor.focus]?.any fun column => column.isOpen && column.directory
+                = if path.length ≤ levels then filer.tree.defaultFolder else cursor.path.getLast?) = true := by
+      cases hv : (problem filer.tree).isSome with
+      | true => left; rfl
+      | false =>
+        right
+        obtain ⟨hf, -, hd⟩ := tree_valid _ hv
+        have hn := (valid_spec _ (show (folderProblem filer.tree.folders).isSome = false by simp [hf])).1
+        have focused (focus : Nat) (path : List String)
+            (h : ((columns filer (levels + 1) path)[focus]?.any fun column => column.isOpen) = true) :
+            focusOf (columns filer (levels + 1) path) focus = focus :=
+          ((focusOf_open filer levels focus path).2).resolve_left (by simp [h])
+        have weaken (focus : Nat) (path : List String) (directory : Option String)
+            (h : ((columns filer (levels + 1) path)[focus]?.any fun column =>
+              column.isOpen && column.directory = directory) = true) :
+            ((columns filer (levels + 1) path)[focus]?.any fun column => column.isOpen) = true := by
+          cases hc : (columns filer (levels + 1) path)[focus]? with
+          | none => simp [hc] at h
+          | some column => simp [hc] at h; simp [h.1]
+        cases e : filer.tree.defaultFolder with
+        | none =>
+          have h := walk_start filer levels (root filer)
+          have ho := focused 0 [] (weaken 0 [] none h.2)
+          simp only [initialCursor, e, Option.map_none, Option.getD_none, List.take_nil, List.length_nil, ho,
+            Nat.zero_le, ite_true, Bool.not_false, decide_true, Bool.true_and, Bool.and_eq_true, decide_eq_true_eq]
+          exact ⟨⟨h.1, trivial⟩, h.2⟩
+        | some id =>
+          have h := walk_along filer id levels (root filer) hn (hd id e)
+          dsimp only [root] at h
+          have ho := focused _ _ (weaken _ _ _ h.2)
+          simp only [initialCursor, e, Option.map_some, Option.getD_some, Nat.add_sub_cancel, ho, Bool.not_false,
+            decide_true, Bool.true_and, Bool.and_eq_true, decide_eq_true_eq]
+          refine ⟨⟨h.1, trivial⟩, ?_⟩
+          have last : (if (pathTo id filer.tree.folders).length ≤ levels then some id
+              else ((pathTo id filer.tree.folders).take levels).getLast?)
+              = ((pathTo id filer.tree.folders).take levels).getLast?.or none := by
+            split
+            . next hl => rw [List.take_of_length_le hl, pathTo_last _ _ (hd id e)]; rfl
+            . simp
+          rw [last]
+          exact h.2
 
     /-- The height is the length of the longest path. -/
     theorem height_paths (folders : List Folder) :
-        (problem folders).isSome = true
+        (folderProblem folders).isSome = true
           ∨ height folders = ((ids folders).map fun id => (pathTo id folders).length).foldr max 0 := by
-      cases hv : (problem folders).isSome with
+      cases hv : (folderProblem folders).isSome with
       | true => left; rfl
       | false =>
         right
@@ -2394,16 +3228,25 @@ fn modeled(folders: &[Folder]) -> Vec<model::Folder> {
     folders.iter().map(model::Folder::from).collect()
 }
 
-fn message(folders: &[Folder], problem: Problem) -> String {
+/// The verified form of what the settings store.
+pub fn stored(threads: &[String], folders: &[Folder], default_folder_id: Option<&str>) -> Tree {
+    Tree {
+        threads: threads.to_vec(),
+        folders: modeled(folders),
+        default_folder: default_folder_id.map(str::to_string),
+    }
+}
+
+fn message(folders: &[model::Folder], problem: Problem) -> String {
     let title = |id: &str| {
-        model::find(id, modeled(folders)).map_or_else(|| id.to_string(), |folder| folder.title)
+        model::find(id, folders.to_vec()).map_or_else(|| id.to_string(), |folder| folder.title)
     };
     match problem {
         Problem::MissingId => "A folder has no id.".to_string(),
         Problem::DuplicateId { id } => format!("{}: two folders have the id {id}.", title(&id)),
         Problem::MissingTitle { .. } => "A folder needs a name.".to_string(),
         Problem::DuplicateThread { thread } => {
-            format!("The thread {thread} is in two places. A thread is in one folder at most.")
+            format!("The thread {thread} is in two places. A thread is in Root or in one folder.")
         }
         Problem::TooDeep => format!(
             "Folders nest up to {} deep, because Root and the folders share {MAX_LEVELS} levels.",
@@ -2416,12 +3259,12 @@ fn message(folders: &[Folder], problem: Problem) -> String {
     }
 }
 
-/// Why the folders cannot be stored.
-pub fn problem(folders: &[Folder]) -> Option<String> {
-    model::problem(modeled(folders)).map(|problem| message(folders, problem))
+/// Why the tree cannot be stored.
+pub fn problem(tree: &Tree) -> Option<String> {
+    model::problem(tree.clone()).map(|problem| message(&tree.folders, problem))
 }
 
-/// A change of the folders. A directory is a folder, or Root without an id.
+/// A change that keeps every thread. A directory is a folder, or Root without an id.
 #[derive(Debug, Clone)]
 pub enum Change {
     Create {
@@ -2432,9 +3275,6 @@ pub enum Change {
     Rename {
         id: String,
         title: String,
-    },
-    Delete {
-        id: String,
     },
     Move {
         id: String,
@@ -2450,36 +3290,69 @@ pub enum Change {
     },
 }
 
-/// The folders after a change, or why it is refused.
-pub fn change(folders: &[Folder], change: Change) -> Result<Vec<Folder>, String> {
-    let before = modeled(folders);
-    let changed = match change {
+/// The tree after a change, or why it is refused.
+pub fn change(tree: &Tree, change: Change) -> Result<Tree, String> {
+    let before = tree.folders.clone();
+    let folders = match change {
         Change::Create { parent, id, title } => {
             model::create_folder(before, parent, id, title.trim())
         }
         Change::Rename { id, title } => model::rename_folder(before, id, title.trim()),
-        Change::Delete { id } => model::delete_folder(before, id),
         Change::Move { id, target } => model::move_folder(before, id, target),
         Change::Reorder { id, down } => model::reorder_folder(before, id, down),
-        Change::File { thread, target } => model::move_thread(before, thread, target),
+        Change::File { thread, target } => {
+            return model::move_thread(tree.clone(), thread, target)
+                .map_err(|problem| message(&tree.folders, problem));
+        }
     };
-    match changed {
-        Ok(folders) => Ok(folders.into_iter().map(Folder::from).collect()),
-        Err(problem) => Err(message(folders, problem)),
-    }
+    let folders = folders.map_err(|problem| message(&tree.folders, problem))?;
+    Ok(Tree {
+        folders,
+        ..tree.clone()
+    })
 }
 
-pub fn top() -> Cursor {
-    Cursor {
-        path: Vec::new(),
-        focus: 0u64.into(),
-        on_thread: false,
+/// Adds or removes levels on the left. A new level holds the ones before in a folder `Inbox`, which
+/// gets an id of `fresh`. A level goes while Root holds one folder and nothing else, and deeper
+/// folders stay stored otherwise.
+pub fn relevel(
+    mut tree: Tree,
+    mut cursor: Cursor,
+    from: u8,
+    to: u8,
+    fresh: impl Fn() -> Result<String, String>,
+) -> Result<(Tree, Cursor), String> {
+    let mut focus = number(cursor.focus);
+    for _ in from..to {
+        let id = fresh()?;
+        tree = model::wrap_inbox(tree.clone(), &id)
+            .map_err(|problem| message(&tree.folders, problem))?;
+        cursor.path.insert(0, id);
+        focus += 1;
     }
+    for _ in to..from {
+        let Some(after) = model::unwrap_top(tree.clone()) else {
+            break;
+        };
+        // Nothing was selected below when the cursor does not name the folder.
+        if cursor.path.first() == tree.folders.first().map(|folder| &folder.id) {
+            cursor.path.remove(0);
+            focus = focus.saturating_sub(1);
+        }
+        tree = after;
+    }
+    cursor.focus = u64::from(focus).into();
+    Ok((tree, cursor))
+}
+
+/// The cursor at the start, which selects the folder of the unfiled threads.
+pub fn initial_cursor(tree: Tree, levels: u8) -> Cursor {
+    model::initial_cursor(tree, levels.into())
 }
 
 /// The cursor that selects a folder at any depth.
-pub fn reveal(folders: &[Folder], id: &str) -> Cursor {
-    let path = model::path_to(id, modeled(folders));
+pub fn reveal(tree: &Tree, id: &str) -> Cursor {
+    let path = model::path_to(id, tree.folders.clone());
     Cursor {
         focus: (path.len().saturating_sub(1) as u64).into(),
         path,
@@ -2513,6 +3386,9 @@ pub struct FolderItem {
     pub folder_count: u32,
     /// Shown threads only, without those of hosts that are away
     pub thread_count: u32,
+    /// The shown threads in it and in all folders below it that are not settled. Deleting the folder
+    /// settles them
+    pub subtree_unsettled_count: u32,
 }
 
 /// A column of the sidebar: one directory, or nothing while no folder is selected on its left.
@@ -2525,7 +3401,7 @@ pub struct Column {
     /// The folder that an open column shows. Null means Root in an open column, and nothing in a closed
     /// one
     pub directory_id: Option<String>,
-    /// `Root`, the title of the folder, or the name of the level in a closed column
+    /// The title of the folder, or the name of the level in Root and in a closed column
     pub title: String,
     /// The folder that the column on the right shows
     pub selected_folder_id: Option<String>,
@@ -2536,7 +3412,7 @@ pub struct Column {
 
 /// The folders and threads that the columns choose from.
 pub struct Deck<'a> {
-    pub folders: &'a [Folder],
+    pub tree: Tree,
     /// The threads of all hosts in their live order
     pub threads: &'a [ThreadRow],
     pub levels: u8,
@@ -2545,7 +3421,7 @@ pub struct Deck<'a> {
 impl Deck<'_> {
     fn filer(&self) -> Filer {
         Filer {
-            folders: modeled(self.folders),
+            tree: self.tree.clone(),
             threads: self.threads.iter().map(|row| row.id.clone()).collect(),
         }
     }
@@ -2579,19 +3455,44 @@ impl Deck<'_> {
         })
     }
 
+    /// The tree without a folder and everything in it, and the threads to settle for that.
+    pub fn delete(&self, id: &str) -> Result<(Tree, Vec<&ThreadRow>), String> {
+        let deleted = model::delete_folder(self.tree.clone(), id)
+            .map_err(|problem| message(&self.tree.folders, problem))?;
+        let live = self.threads.iter().filter(|row| !row.settled);
+        let live = live.map(|row| row.id.clone()).collect();
+        let leaving = model::leaving(self.tree.clone(), deleted.clone(), live);
+        let leaving: HashSet<String> = leaving.into_iter().collect();
+        let rows = self.threads.iter();
+        let rows = rows.filter(|row| leaving.contains(&row.id)).collect();
+        Ok((deleted.tree, rows))
+    }
+
     /// The columns for a cursor and the level of the active one.
     pub fn columns(&self, cursor: &Cursor) -> (Vec<Column>, u32) {
         let columns = self.model_columns(cursor);
         let focus = number(model::focus_of(columns.clone(), cursor.focus.clone()));
-        let rows = model::rows(None, modeled(self.folders));
-        let holders: HashMap<&str, &str> = rows
+        let rows = model::rows(None, self.tree.folders.clone());
+        let landing = model::landing(self.tree.clone());
+        let filed = rows
             .iter()
-            .flat_map(|row| row.threads.iter().map(|id| (id.as_str(), row.id.as_str())))
-            .collect();
+            .flat_map(|row| row.threads.iter().map(|id| (id, Some(row.id.as_str()))));
+        let in_root = self.tree.threads.iter().map(|id| (id, None));
+        let places: HashMap<&String, Option<&str>> = in_root.chain(filed).collect();
         let mut thread_counts: HashMap<&str, u32> = HashMap::new();
+        let mut unsettled_counts: HashMap<&str, u32> = HashMap::new();
         for thread in self.threads {
-            if let Some(holder) = holders.get(thread.id.as_str()) {
-                *thread_counts.entry(holder).or_default() += 1;
+            let place = places.get(&thread.id).copied();
+            if let Some(folder) = place.unwrap_or(landing.as_deref()) {
+                *thread_counts.entry(folder).or_default() += 1;
+                *unsettled_counts.entry(folder).or_default() += u32::from(!thread.settled);
+            }
+        }
+        // Every folder comes after the one that holds it, so that its own sum is complete here.
+        for row in rows.iter().rev() {
+            if let Some(parent) = row.parent.as_deref() {
+                let below = unsettled_counts.get(row.id.as_str()).copied();
+                *unsettled_counts.entry(parent).or_default() += below.unwrap_or(0);
             }
         }
         let mut folder_counts: HashMap<&str, u32> = HashMap::new();
@@ -2616,6 +3517,7 @@ impl Deck<'_> {
                 item_count: folder_count + thread_count,
                 folder_count,
                 thread_count,
+                subtree_unsettled_count: unsettled_counts.get(id.as_str()).copied().unwrap_or(0),
                 id,
             }
         };
@@ -2630,7 +3532,6 @@ impl Deck<'_> {
                 is_open: column.is_open,
                 title: match &column.directory {
                     Some(id) => title(id),
-                    None if column.is_open => "Root".to_string(),
                     None => format!("Level {level}"),
                 },
                 threads: shown
@@ -2680,9 +3581,15 @@ mod tests {
         }
     }
 
+    fn tree(threads: &[&str], folders: Vec<Folder>, landing: Option<&str>) -> Tree {
+        let threads: Vec<_> = threads.iter().map(|id| id.to_string()).collect();
+        stored(&threads, &folders, landing)
+    }
+
     /// `work` with `front` (`t2`) and `back`, and `home` (`t3` and a thread of a host that is away).
-    fn sample() -> Vec<Folder> {
-        vec![
+    /// Root has `t4`, and `t5` is unfiled.
+    fn sample(landing: Option<&str>) -> Tree {
+        let folders = vec![
             folder(
                 "work",
                 &["t1"],
@@ -2692,25 +3599,30 @@ mod tests {
                 ],
             ),
             folder("home", &["t3", "away"], vec![]),
-        ]
+        ];
+        tree(&["t4"], folders, landing)
     }
 
-    fn outline(folders: &[Folder]) -> String {
-        let one = |folder: &Folder| {
-            let mut inside = folder.threads.clone();
-            if !folder.folders.is_empty() {
-                inside.insert(0, outline(&folder.folders));
-            }
-            format!("{}({})", folder.id, inside.join(" "))
-        };
-        folders.iter().map(one).collect::<Vec<_>>().join(" ")
+    fn entries(folders: &[model::Folder], threads: &[String]) -> String {
+        let folders = folders.iter().map(|folder| {
+            let inside = entries(&folder.folders, &folder.threads);
+            format!("{}({inside})", folder.id)
+        });
+        let all: Vec<_> = folders.chain(threads.iter().cloned()).collect();
+        all.join(" ")
+    }
+
+    /// Everything in Root, and the folder of the unfiled threads.
+    fn outline(tree: &Tree) -> String {
+        let landing = tree.default_folder.as_deref().unwrap_or("Root");
+        format!("{} > {landing}", entries(&tree.folders, &tree.threads))
     }
 
     /// The columns with their folders, `*` after the selected one, and their threads.
-    fn shown(folders: &[Folder], levels: u8, cursor: &Cursor) -> Vec<String> {
+    fn shown(tree: &Tree, levels: u8, cursor: &Cursor) -> Vec<String> {
         let threads = ["t1", "t2", "t3", "t4", "t5"].map(row);
         let deck = Deck {
-            folders,
+            tree: tree.clone(),
             threads: &threads,
             levels,
         };
@@ -2725,7 +3637,7 @@ mod tests {
             });
             let threads = column.threads.iter().map(|thread| thread.id.clone());
             let entries: Vec<_> = folders.chain(threads).collect();
-            let state = if column.is_open { "" } else { "?" };
+            let state = if column.is_open { "" } else { " closed" };
             format!(
                 "{} {}{state} | {}",
                 column.level,
@@ -2739,36 +3651,148 @@ mod tests {
     fn at(path: &[&str]) -> Cursor {
         Cursor {
             path: path.iter().map(|id| id.to_string()).collect(),
-            ..top()
+            focus: 0u64.into(),
+            on_thread: false,
         }
     }
 
     #[test]
     fn root_is_on_the_left_and_level_one_on_the_right() {
-        let folders = sample();
+        let tree = sample(None);
         assert_eq!(
-            shown(&folders, 2, &top()),
-            ["2 Root | work:2+1 home:0+1 t4 t5", "1 Level 1? | "]
+            shown(&tree, 2, &at(&[])),
+            ["2 Level 2 | work:2+1 home:0+1 t4 t5", "1 Level 1 closed | "]
         );
         assert_eq!(
-            shown(&folders, 3, &at(&["work"])),
+            shown(&tree, 3, &at(&["work"])),
             [
-                "3 Root | work*:2+1 home:0+1 t4 t5",
+                "3 Level 3 | work*:2+1 home:0+1 t4 t5",
                 "2 WORK | front:0+1 back:0+0 t1",
-                "1 Level 1? | "
+                "1 Level 1 closed | "
             ]
         );
         assert_eq!(
-            shown(&folders, 2, &at(&["work", "front"])),
+            shown(&tree, 2, &at(&["work", "front"])),
             [
-                "2 Root | work*:2+1 home:0+1 t4 t5",
+                "2 Level 2 | work*:2+1 home:0+1 t4 t5",
                 "1 WORK | front*:0+1 back:0+0 t1"
             ]
         );
-        assert_eq!(shown(&[], 2, &top())[0], "2 Root | t1 t2 t3 t4 t5");
-        let all = shown(&folders, MAX_LEVELS, &at(&["work", "back"]));
+        assert_eq!(
+            shown(&tree, 1, &at(&[])),
+            ["1 Level 1 | work:2+1 home:0+1 t4 t5"]
+        );
+        let all = shown(&tree, MAX_LEVELS, &at(&["work", "back"]));
         assert_eq!(all.len(), 8);
         assert_eq!(all[2], "6 BACK | ");
+    }
+
+    #[test]
+    fn unfiled_threads_are_in_their_folder() {
+        let tree = sample(Some("back"));
+        let cursor = initial_cursor(tree.clone(), 3);
+        assert_eq!(cursor.path, ["work", "back"]);
+        assert_eq!(
+            shown(&tree, 3, &cursor),
+            [
+                "3 Level 3 | work*:2+1 home:0+1 t4",
+                "2 WORK | front:0+1 back*:0+1 t1",
+                "1 BACK | t5"
+            ]
+        );
+        // With fewer columns, the last one shows the way to the folder.
+        let cursor = initial_cursor(tree.clone(), 2);
+        assert_eq!((cursor.path.len(), number(cursor.focus)), (1, 1));
+        assert_eq!(initial_cursor(tree, 1), at(&[]));
+        assert_eq!(initial_cursor(sample(None), 2), at(&[]));
+    }
+
+    #[test]
+    fn folders_count_what_a_deletion_settles() {
+        let mut threads = ["t1", "t2", "t3", "t4", "t5"].map(row);
+        threads[0].settled = true;
+        let deck = |landing: Option<&str>| Deck {
+            tree: sample(landing),
+            threads: &threads,
+            levels: 2,
+        };
+        let counts = |landing: Option<&str>| {
+            let (columns, _) = deck(landing).columns(&at(&["work"]));
+            let folders = columns.iter().flat_map(|column| &column.folders);
+            let counts = folders.map(|folder| folder.subtree_unsettled_count);
+            counts.collect::<Vec<_>>()
+        };
+        let deleted = |landing: Option<&str>, id: &str| {
+            let deck = deck(landing);
+            let (tree, rows) = deck.delete(id).unwrap();
+            assert_eq!(problem(&tree), None);
+            let rows: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+            format!("{}: {}", outline(&tree), rows.join(" "))
+        };
+        // `work`, `home`, `front` and `back`.
+        assert_eq!(counts(None), [1, 1, 1, 0]);
+        assert_eq!(counts(Some("back")), [2, 1, 1, 1]);
+        let without_work = "home(t3 away) t4 > Root";
+        assert_eq!(deleted(None, "work"), format!("{without_work}: t2"));
+        assert_eq!(
+            deleted(Some("back"), "work"),
+            format!("{without_work}: t2 t5")
+        );
+        assert_eq!(
+            deleted(Some("back"), "back"),
+            "work(front(t2) t1) home(t3 away) t4 > work: t5"
+        );
+        assert_eq!(
+            deleted(Some("back"), "home"),
+            "work(front(t2) back() t1) t4 > back: t3"
+        );
+        assert!(deck(None).delete("gone").unwrap_err().contains("id gone"));
+    }
+
+    #[test]
+    fn a_new_level_holds_the_ones_before() {
+        let id = || Ok("new".to_string());
+        let start = Cursor {
+            focus: 1u64.into(),
+            ..at(&["work"])
+        };
+        let (up, cursor) = relevel(sample(None), start.clone(), 2, 3, id).unwrap();
+        let inside = "work(front(t2) back() t1) home(t3 away) t4";
+        assert_eq!(outline(&up), format!("new({inside}) > new"));
+        assert_eq!(
+            (cursor.path.join(" "), number(cursor.focus.clone())),
+            ("new work".into(), 2)
+        );
+        assert_eq!(
+            shown(&up, 3, &cursor)[1..],
+            [
+                "2 INBOX | work*:2+1 home:0+1 t4 t5".replace("INBOX", "Inbox"),
+                "1 WORK | front:0+1 back:0+0 t1".to_string()
+            ]
+        );
+        let down = relevel(up.clone(), cursor, 3, 2, id).unwrap();
+        assert_eq!(down, (sample(None), start.clone()));
+
+        // Anything beside the folder keeps it.
+        let file = Change::File {
+            thread: "t5".into(),
+            target: None,
+        };
+        let beside = change(&up, file).unwrap();
+        let kept = relevel(beside.clone(), at(&["new"]), 3, 1, id).unwrap();
+        assert_eq!(kept, (beside, at(&["new"])));
+
+        let named = std::cell::Cell::new(0);
+        let fresh = || {
+            named.set(named.get() + 1);
+            Ok(format!("n{}", named.get()))
+        };
+        let (deep, cursor) = relevel(sample(None), start.clone(), 2, 7, fresh).unwrap();
+        assert_eq!(cursor.path.join(" "), "n5 n4 n3 n2 n1 work");
+        let error = relevel(deep.clone(), cursor.clone(), 7, 8, fresh).unwrap_err();
+        assert!(error.contains("up to 7 deep"), "{error}");
+        let back = relevel(deep, cursor, 7, 1, fresh).unwrap();
+        assert_eq!(back, (sample(None), start));
     }
 
     #[test]
@@ -2782,53 +3806,45 @@ mod tests {
                     id: text("new"),
                     title: text(" New "),
                 },
-                "work(front(t2) back() new() t1) home(t3 away)",
-            ),
-            (
-                Change::Delete { id: text("work") },
-                "front(t2) back() home(t3 away)",
-            ),
-            (
-                Change::Delete { id: text("front") },
-                "work(back() t1 t2) home(t3 away)",
+                "work(front(t2) back() new() t1) home(t3 away) t4 > back",
             ),
             (
                 Change::Move {
                     id: text("home"),
                     target: to("back"),
                 },
-                "work(front(t2) back(home(t3 away)) t1)",
+                "work(front(t2) back(home(t3 away)) t1) t4 > back",
             ),
             (
                 Change::Move {
                     id: text("front"),
                     target: None,
                 },
-                "work(back() t1) home(t3 away) front(t2)",
+                "work(back() t1) home(t3 away) front(t2) t4 > back",
             ),
             (
                 Change::Reorder {
                     id: text("back"),
                     down: false,
                 },
-                "work(back() front(t2) t1) home(t3 away)",
+                "work(back() front(t2) t1) home(t3 away) t4 > back",
             ),
             (
                 Change::File {
                     thread: text("t2"),
                     target: to("home"),
                 },
-                "work(front() back() t1) home(t2 t3 away)",
+                "work(front() back() t1) home(t2 t3 away) t4 > back",
             ),
             (
                 Change::File {
                     thread: text("t2"),
                     target: None,
                 },
-                "work(front() back() t1) home(t3 away)",
+                "work(front() back() t1) home(t3 away) t2 t4 > back",
             ),
         ] {
-            let changed = change(&sample(), step.clone()).unwrap();
+            let changed = change(&sample(Some("back")), step.clone()).unwrap();
             assert_eq!(outline(&changed), expected, "{step:?}");
             assert_eq!(problem(&changed), None);
         }
@@ -2836,13 +3852,14 @@ mod tests {
             id: text("back"),
             title: text(" Backend "),
         };
-        let renamed = change(&sample(), renamed).unwrap();
-        assert_eq!(renamed[0].folders[1].title, "Backend");
+        let renamed = change(&sample(Some("back")), renamed).unwrap();
+        assert_eq!(renamed.folders[0].folders[1].title, "Backend");
+        assert_eq!(renamed.default_folder.as_deref(), Some("back"));
     }
 
     #[test]
     fn refused_changes_say_why() {
-        let refused = |step| change(&sample(), step).unwrap_err();
+        let refused = |step| change(&sample(None), step).unwrap_err();
         let shift = |id: &str, target: &str| Change::Move {
             id: id.into(),
             target: Some(target.into()),
@@ -2859,31 +3876,50 @@ mod tests {
         for depth in (1..7).rev() {
             deep = folder(&format!("f{depth}"), &[], vec![deep]);
         }
-        let folders = vec![deep, folder("other", &[], vec![])];
-        assert_eq!(problem(&folders), None);
-        let error = change(&folders, shift("other", "f7")).unwrap_err();
+        let deep = tree(&[], vec![deep, folder("other", &[], vec![])], None);
+        assert_eq!(problem(&deep), None);
+        let error = change(&deep, shift("other", "f7")).unwrap_err();
         assert!(error.contains("up to 7 deep"), "{error}");
-        assert!(change(&folders, shift("other", "f6")).is_ok());
+        assert!(change(&deep, shift("other", "f6")).is_ok());
     }
 
     #[test]
-    fn stored_folders_are_checked() {
+    fn a_stored_tree_is_checked() {
         let twice = vec![folder("a", &[], vec![folder("a", &[], vec![])])];
-        assert!(problem(&twice).unwrap().contains("the id a"));
+        assert!(
+            problem(&tree(&[], twice, None))
+                .unwrap()
+                .contains("the id a")
+        );
         let shared = vec![folder("a", &["t"], vec![folder("b", &["t"], vec![])])];
-        assert!(problem(&shared).unwrap().contains("The thread t"));
+        assert!(
+            problem(&tree(&[], shared, None))
+                .unwrap()
+                .contains("The thread t")
+        );
+        let one = || vec![folder("a", &["t"], vec![])];
+        assert!(
+            problem(&tree(&["t"], one(), None))
+                .unwrap()
+                .contains("The thread t")
+        );
+        assert!(
+            problem(&tree(&[], one(), Some("b")))
+                .unwrap()
+                .contains("the id b")
+        );
+        assert_eq!(problem(&tree(&["u"], one(), Some("a"))), None);
     }
 
     #[test]
     fn keys_move_through_folders_and_threads() {
-        let folders = sample();
         let threads = ["t1", "t2", "t3", "t4", "t5"].map(row);
         let deck = Deck {
-            folders: &folders,
+            tree: sample(None),
             threads: &threads,
             levels: 3,
         };
-        let mut cursor = top();
+        let mut cursor = at(&[]);
         let mut go = |step: Move, current: Option<&str>| {
             let (next, open) = deck.navigate(cursor.clone(), current.map(str::to_string), step);
             cursor = next;
@@ -2913,9 +3949,9 @@ mod tests {
 
     #[test]
     fn a_folder_is_revealed_with_its_path() {
-        let cursor = reveal(&sample(), "back");
+        let cursor = reveal(&sample(None), "back");
         assert_eq!(cursor.path, ["work", "back"]);
         assert_eq!(number(cursor.focus), 1);
-        assert_eq!(reveal(&sample(), "gone"), top());
+        assert_eq!(reveal(&sample(None), "gone"), at(&[]));
     }
 }

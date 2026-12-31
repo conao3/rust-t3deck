@@ -54,6 +54,8 @@ export type FolderItem = {
   itemCount: number
   folderCount: number
   threadCount: number
+  /** The open threads in it and in all folders below it, which its deletion settles */
+  subtreeUnsettledCount: number
 }
 
 /** A directory of the sidebar, or an empty place while no folder is selected on its left. */
@@ -84,6 +86,12 @@ export type DeckState = {
   shortcuts: { digits: string[]; prefix: string | null; moves: string[] }
   config: { preferences: Preferences; keybindings: Keybindings; folders: Folder[] }
 }
+
+/** A thread and the host that has it. */
+export type ThreadTarget = { threadId: string; environmentId: string; primary: boolean }
+
+/** A deleted folder leaves threads that only the embedded T3 Code can settle. */
+export type DeletedFolder = { state: DeckState; settleThreads: ThreadTarget[] }
 
 export type KeyResolution = {
   notation: string
@@ -174,8 +182,11 @@ export const api = {
     (await run<{ createFolder: DeckState }>("CreateFolder", { parentId, title })).createFolder,
   renameFolder: async (id: string, title: string) =>
     (await run<{ renameFolder: DeckState }>("RenameFolder", { id, title })).renameFolder,
+  /** The threads that it returns stay hidden until they are settled or cleared. */
   deleteFolder: async (id: string) =>
-    (await run<{ deleteFolder: DeckState }>("DeleteFolder", { id })).deleteFolder,
+    (await run<{ deleteFolder: DeletedFolder }>("DeleteFolder", { id })).deleteFolder,
+  clearSettling: async (threadIds: string[]) =>
+    (await run<{ clearSettling: DeckState }>("ClearSettling", { threadIds })).clearSettling,
   moveFolder: async (id: string, targetParentId: string | null) =>
     (await run<{ moveFolder: DeckState }>("MoveFolder", { id, targetParentId })).moveFolder,
   reorderFolder: async (id: string, direction: -1 | 1) =>

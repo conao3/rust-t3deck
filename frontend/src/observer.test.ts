@@ -87,6 +87,7 @@ class ObjectStore {
 
 class Socket extends EventTarget {
   static readonly OPEN = 1
+  readyState = Socket.OPEN
   sent: unknown[] = []
   constructor(
     readonly url: string,
@@ -101,6 +102,10 @@ class Socket extends EventTarget {
   receive(data: unknown) {
     const text = typeof data === "string" ? data : JSON.stringify(data)
     this.dispatchEvent(new MessageEvent("message", { data: text }))
+  }
+  close() {
+    this.readyState = 3
+    this.dispatchEvent(new Event("close"))
   }
 }
 
@@ -236,6 +241,45 @@ const removed = (sequence: number) => ({
   location: "active",
   threadId: "t",
 })
+
+const OWN = "ws://127.0.0.1:4774/ws"
+const REMOTE = `wss://a.lan/ws?wsTicket=${SECRET}`
+const own = (threadId: string) => ({ threadId, environmentId: "own", primary: true })
+const remote = (threadId: string, environmentId = "a") => ({
+  threadId,
+  environmentId,
+  primary: false,
+})
+const exit = (requestId: unknown, value: object = { _tag: "Success", value: {} }) => ({
+  _tag: "Exit",
+  requestId,
+  exit: value,
+})
+const refusal = { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: SECRET } }] }
+
+/** The requests after the first one, which is of T3 Code. */
+const requests = (socket: Socket) =>
+  socket.sent.slice(1).map((text): Record<string, unknown> => JSON.parse(String(text)))
+const result = (succeeded: string[], failed: object[]) => [
+  { type: "t3deck:settle-result", succeeded, failed },
+]
+
+const offline = (threadId: string) => ({ threadId, reason: "Host is not connected" })
+
+/** A page with one remote host and a disabled one. */
+const connected = async () => {
+  const page = await started({
+    catalog: new Map([["document", catalog(["a", "off"], ["off"])]]),
+    shell: new Map(),
+  })
+  page.taken()
+  const connect = (address: string) => {
+    const socket = new page.scope.WebSocket(address)
+    socket.send(request(0, "server.getConfig"))
+    return socket
+  }
+  return { ...page, connect }
+}
 
 describe("createHostObserver", () => {
   test("reports the stored hosts and thread lists without any secret", async () => {
@@ -379,6 +423,99 @@ describe("createHostObserver", () => {
       other.receive(chunk(7, removed(1)))
     }
     expect(page.taken()).toEqual([])
+  })
+
+  describe("settleThreads", () => {
+    test("asks every host on the socket of T3 Code and reports once", async () => {
+      const page = await connected()
+      const [primary, beta] = [page.connect(OWN), page.connect(REMOTE)]
+      page.observer.settleThreads([own("t1"), remote("t2"), own("t3")])
+      const [first, third] = requests(primary)
+      const [second] = requests(beta)
+      expect(first).toEqual({
+        _tag: "Request",
+        id: "9000000000001",
+        tag: "orchestration.dispatchCommand",
+        payload: {
+          type: "thread.settle",
+          commandId: expect.stringMatching(/^t3deck-settle-./),
+          threadId: "t1",
+        },
+        headers: [],
+      })
+      expect(second).toMatchObject({ id: "9000000000002", payload: { threadId: "t2" } })
+      expect(third).toMatchObject({ id: "9000000000003", payload: { threadId: "t3" } })
+      primary.receive([exit(0), exit("9000000000001"), { _tag: "Pong" }])
+      // An answer counts only on the socket of its request.
+      primary.receive(exit("9000000000002"))
+      beta.receive(chunk("9000000000002", {}))
+      beta.receive("9000000000002 is not JSON")
+      primary.receive(exit("9000000000003", refusal))
+      expect(page.taken()).toEqual([])
+      beta.receive(exit("9000000000002"))
+      const refused = { threadId: "t3", reason: expect.stringContaining("refused") }
+      const messages = page.taken()
+      expect(messages).toEqual(result(["t1", "t2"], [refused]))
+      expect(JSON.stringify(messages)).not.toContain(SECRET)
+      beta.receive(exit("9000000000002"))
+      await settle()
+      expect(page.taken()).toEqual([])
+    })
+
+    test("names the hosts without a socket", async () => {
+      const page = await connected()
+      const idle = new page.scope.WebSocket(OWN)
+      idle.send(JSON.stringify({ _tag: "Ping" }))
+      page.connect("wss://off.lan/ws")
+      const closed = page.connect(REMOTE)
+      closed.close()
+      page.observer.settleThreads([own("t1"), remote("t2"), remote("t3", "off"), remote("t4", "x")])
+      expect(page.taken()).toEqual(result([], ["t1", "t2", "t3", "t4"].map(offline)))
+      const closing = page.connect(REMOTE)
+      closing.readyState = 2
+      page.observer.settleThreads([remote("t2")])
+      expect(page.taken()).toEqual(result([], [offline("t2")]))
+      expect([idle, closed, closing].flatMap(requests)).toEqual([])
+      page.observer.settleThreads([])
+      expect(page.taken()).toEqual(result([], []))
+    })
+
+    test("uses the latest open socket", async () => {
+      const page = await connected()
+      const [first, second] = [page.connect(OWN), page.connect(OWN)]
+      page.observer.settleThreads([own("t1")])
+      expect([first, second].map((socket) => requests(socket).length)).toEqual([0, 1])
+      second.close()
+      expect(page.taken()).toEqual(
+        result([], [{ threadId: "t1", reason: "The connection to the host was lost" }]),
+      )
+      page.observer.settleThreads([own("t1")])
+      first.receive(exit("9000000000002"))
+      expect(page.taken()).toEqual(result(["t1"], []))
+    })
+
+    test("gives up on a silent or broken socket", async () => {
+      const page = await connected()
+      const primary = page.connect(OWN)
+      page.observer.settleThreads([own("t1"), own("t2")])
+      primary.receive(exit("9000000000001"))
+      await vi.advanceTimersByTimeAsync(9_900)
+      expect(page.taken()).toEqual([])
+      await vi.advanceTimersByTimeAsync(200)
+      const silent = { threadId: "t2", reason: "The host did not answer" }
+      expect(page.taken()).toEqual(result(["t1"], [silent]))
+
+      vi.spyOn(Socket.prototype, "send").mockImplementation(() => {
+        throw new Error(SECRET)
+      })
+      const broken = new page.scope.WebSocket(REMOTE)
+      expect(() => broken.send(request(1))).toThrow(SECRET)
+      page.observer.settleThreads([remote("t3")])
+      vi.restoreAllMocks()
+      const messages = page.taken()
+      expect(messages).toMatchObject(result([], [{ threadId: "t3" }]))
+      expect(JSON.stringify(messages)).not.toContain(SECRET)
+    })
   })
 
   test("keeps the socket class as it was", () => {

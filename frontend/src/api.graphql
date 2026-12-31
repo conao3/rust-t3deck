@@ -70,6 +70,7 @@ fragment State on DeckState {
       itemCount
       folderCount
       threadCount
+      subtreeUnsettledCount
     }
     threads {
       id
@@ -187,6 +188,19 @@ mutation RenameFolder($id: String!, $title: String!) {
 
 mutation DeleteFolder($id: String!) {
   deleteFolder(id: $id) {
+    state {
+      ...State
+    }
+    settleThreads {
+      threadId
+      environmentId
+      primary
+    }
+  }
+}
+
+mutation ClearSettling($threadIds: [String!]!) {
+  clearSettling(threadIds: $threadIds) {
     ...State
   }
 }

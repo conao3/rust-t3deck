@@ -126,7 +126,13 @@ pub struct Merged {
 }
 
 impl Merged {
-    pub fn new(primary: &Primary, remotes: &Remotes, show_settled: bool) -> Self {
+    /// Leaves out the threads that `is_hidden` names.
+    pub fn new(
+        primary: &Primary,
+        remotes: &Remotes,
+        show_settled: bool,
+        is_hidden: impl Fn(&str) -> bool,
+    ) -> Self {
         let mut others: Vec<(&str, &str, Option<&Shell>)> = remotes
             .0
             .iter()
@@ -153,7 +159,7 @@ impl Merged {
             }
             let mut threads = shell.map_or_else(Vec::new, |shell| shell.threads(show_settled));
             // Folders name threads by id alone. Two hosts share one only when their data was copied.
-            threads.retain(|thread| known.insert(thread.id.clone()));
+            threads.retain(|thread| known.insert(thread.id.clone()) && !is_hidden(&thread.id));
             for thread in &mut threads {
                 thread.environment_id = id.to_string();
                 thread.host.clone_from(&label);
@@ -211,7 +217,7 @@ mod tests {
             label: "alpha",
             shell,
         };
-        Merged::new(&primary, remotes, false)
+        Merged::new(&primary, remotes, false, |_| false)
     }
 
     fn ids(remotes: &Remotes) -> Vec<String> {

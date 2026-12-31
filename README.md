@@ -4,7 +4,7 @@
 <p align="center"><a href="#quick-start">Quick start</a> | <a href="#hosts">Hosts</a> | <a href="#before-and-after">Before and after</a> | <a href="#folders">Folders</a> | <a href="#keybindings">Keybindings</a> | <a href="#settings">Settings</a> | <a href="#architecture">Architecture</a> | <a href="#verification">Verification</a> | <a href="#license">License</a></p>
 <h1>t3deck</h1>
 
-Running dozens of concurrent agent threads in [T3 Code](https://github.com/pingdotgg/t3code) quickly turns a single flat sidebar into a wall of scrolling. `t3deck` puts a filer with two to eight columns (Miller columns) beside the real T3 Code Web UI: you sort the threads of all your T3 Code hosts into nested folders, and reach every folder and thread with configurable Emacs-style shortcuts (`C-1`, `M-1`, `C-M-1`, and more).
+Running dozens of concurrent agent threads in [T3 Code](https://github.com/pingdotgg/t3code) quickly turns a single flat sidebar into a wall of scrolling. `t3deck` puts a filer with one to eight columns (Miller columns) beside the real T3 Code Web UI: you sort the threads of all your T3 Code hosts into nested folders, and reach every folder and thread with configurable Emacs-style shortcuts (`C-1`, `M-1`, `C-M-1`, and more).
 
 The name comes from `t3` (T3 Code) + `deck` (a control deck or stream deck for switching across active agent threads). `t3deck` is an unofficial third-party project and is not affiliated with T3 Code or Ping Labs.
 
@@ -45,7 +45,7 @@ The credentials of the hosts stay in the embedded T3 Code, and `t3deck` never ta
 
 Before, every project, routine, sub-task, and ad-hoc chat lives in one flat sidebar, so jumping between areas of work means scrolling and hunting by eye.
 
-After, every thread is where you put it. The sidebar shows folders side by side, like the columns of a file manager. Press `M-1`..`M-9` to select a folder or open a thread in Root, and `C-1`..`C-9` for the selected folder next to it. The keys work in the sidebar and inside the T3 Code editor and terminal, and all other keys stay with T3 Code.
+After, every thread is where you put it. The sidebar shows folders side by side, like the columns of a file manager. Press `C-1`..`C-9` to open a thread of the selected folder, and `M-1`..`M-9` to select another folder in the column on its left. The keys work in the sidebar and inside the T3 Code editor and terminal, and all other keys stay with T3 Code.
 
 ## Folders
 
@@ -53,18 +53,25 @@ The column on the far left shows Root, and every other column shows the folder t
 
 | Levels | Columns from left to right |
 | --- | --- |
+| 1 | Level 1 `C-` (Root) |
 | 2 (default) | Level 2 `M-` (Root), Level 1 `C-` |
 | 3 | Level 3 `C-M-` (Root), Level 2 `M-`, Level 1 `C-` |
 
-Settings changes the number of levels from 2 to 8. New columns appear on the left, so level 1 and level 2 keep their keys. With fewer levels, deeper folders stay stored and come back with more levels.
+At first, Root holds one folder, `Inbox`. It is selected and shows all threads at level 1. New threads appear there too, until you put them somewhere else. `Inbox` is a folder like any other: rename, reorder, move or delete it.
+
+Settings changes the number of levels from 1 to 8:
+
+- A new level puts everything in Root into a new folder `Inbox`, which becomes the only entry of the new column on the left. The other columns keep their contents, their selection and their keys. With 3 levels, for example, level 3 shows `Inbox`, and level 2 still shows `Inbox` and `Work`.
+- Removing a level takes the folder in Root away again and leaves what is in it, while it is the only entry of Root. Otherwise nothing moves, and folders below the last column stay stored.
+- Folders nest up to seven deep, which eight levels show completely. A new level that would nest them deeper is refused.
 
 - Root and every folder can hold both folders and threads. A column lists its folders first, in your order, and then its threads: pinned ones first, then the latest conversation.
-- A thread is in one folder at most. New threads appear in Root.
+- A thread is in Root or in one folder. One that you put in Root stays there.
 - The folder button in the header of a column creates a folder there. Double-click a folder to rename it. Enter confirms and Escape cancels.
 - Drag a thread or a folder onto a folder, or onto a column to move it into the directory that the column shows.
 - The menu of a folder (at the end of its row, or with the right mouse button) renames, reorders and deletes it, or moves it to Root. The menu of a thread moves it to any folder or to Root, also without a mouse.
-- Deleting a folder deletes nothing in it: its folders and threads move to the directory above.
-- Folders nest up to seven deep, which eight levels show completely.
+- Deleting a folder deletes the folders in it and settles all their threads in T3 Code. The deck asks first when there are open threads. When the folder also showed the new threads, later ones appear in the directory above.
+- T3 Code settles a thread on its own host. One that it cannot settle, because it is still running or its host is not connected, shows again in the directory of the new threads, and the header names the reason. Hosts that are only reachable over T3 Connect or SSH count as not connected here.
 
 Each column except level 1 can shrink to a slim rail that keeps its numbers, and the whole sidebar can be hidden while the keys still work.
 
@@ -107,13 +114,13 @@ The settings are in `$XDG_CONFIG_HOME/t3deck/config.toml`, or in `~/.config/t3de
 
 - **Primary host**: Streams the live threads of the local `t3 serve` over orchestration protocol 2 via [t3wire](https://github.com/conao3/rust-t3wire), while keeping all thread chat, diff review, approvals, and terminals handled by the real T3 Code Web UI.
 - **One local server**: Runs one `axum` server on a fixed loopback port. The sidebar page is at `/__t3deck__/`, and every other path is a reverse proxy to `t3 serve`. Both share one origin, so the WebView keeps the hosts and the settings of the embedded T3 Code across restarts.
-- **Reverse proxy**: Relays HTTP and WebSocket traffic to `t3 serve`, lets only the t3deck page embed it, rewrites its own origin for the session of T3 Code, and injects a small script that hides the built-in sidebar, forwards the configured shortcuts and reports the remote hosts.
+- **Reverse proxy**: Relays HTTP and WebSocket traffic to `t3 serve`, lets only the t3deck page embed it, rewrites its own origin for the session of T3 Code, and injects a small script that hides the built-in sidebar, forwards the configured shortcuts, reports the remote hosts, and settles the threads of deleted folders on the connections of T3 Code.
 - **Remote hosts**: The embedded T3 Code connects to them. The script reports only their names, projects and thread states to the local GraphQL API, which joins them with the primary host.
 - **Desktop + Web**: Built in Rust + Tauri 2 (single WebView) with a React 19 + TanStack + React Aria Components + Tailwind CSS v4 frontend and a local GraphQL API.
 
 ## Verification
 
-The keymap and the folders are written and proved in Lean 4, and [leanfran](https://github.com/conao3/lean-leanfran) compiles them to the Rust code that runs. The proofs cover, among other things, that every binding of a keymap without conflicts is reachable, that a prefix sequence always ends and Escape cancels it, that a slot chooses exactly the entry at its place, that a thread is in one folder at most, that deleting a folder loses no thread, and that a folder never moves into itself. [leankeel](https://github.com/conao3/rust-leankeel) refuses `sorry` and extra axioms, and [leanassay](https://github.com/conao3/lean-leanassay) checks that the theorems reject broken versions of the functions.
+The keymap and the folders are written and proved in Lean 4, and [leanfran](https://github.com/conao3/lean-leanfran) compiles them to the Rust code that runs. The proofs cover, among other things, that every binding of a keymap without conflicts is reachable, that a prefix sequence always ends and Escape cancels it, that a slot chooses exactly the entry at its place, that a thread shows in one place only, that a new level keeps every thread in its place and goes without a trace, that deleting a folder settles exactly the threads in it, and that a folder never moves into itself. [leankeel](https://github.com/conao3/rust-leankeel) refuses `sorry` and extra axioms, and [leanassay](https://github.com/conao3/lean-leanassay) checks that the theorems reject broken versions of the functions.
 
 ```bash
 nix develop --command make check

@@ -52,7 +52,7 @@ const CHORDS = [
 
 const LEVEL_OPTIONS = Array.from({ length: MAX_LEVELS - MIN_LEVELS + 1 }, (_, index) => {
   const id = String(MIN_LEVELS + index)
-  return { id, label: `${id} levels` }
+  return { id, label: id === "1" ? "1 level" : `${id} levels` }
 })
 
 const IDLE: KeyStage = { awaiting: "IDLE", level: 0 }
@@ -264,8 +264,12 @@ function Editor(props: {
           <p className="text-xs text-muted">
             Level 1 is the column on the right, and level 2 is the next one to its left. More levels
             add columns on the left, so the lower levels keep their keys. The column on the far left
-            shows Root, and every other one shows the folder that is selected on its left. With
-            fewer levels, deeper folders stay stored.
+            shows Root, and every other one shows the folder that is selected on its left.
+          </p>
+          <p className="text-xs text-muted">
+            A new level puts everything that the column on the far left shows into a new folder,
+            Inbox. Removing a level takes that folder away again while nothing is beside it.
+            Otherwise nothing moves, and folders below the last column stay stored.
           </p>
         </section>
         <section className="flex flex-col gap-3">

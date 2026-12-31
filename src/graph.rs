@@ -67,6 +67,23 @@ pub enum SaveResult {
     Rejected(Rejection),
 }
 
+/// A thread and the host that has it.
+#[derive(Debug, Clone, PartialEq, Eq, SimpleObject)]
+pub struct ThreadTarget {
+    pub thread_id: String,
+    /// Empty while the environment of the primary host is unknown
+    pub environment_id: String,
+    /// Whether the thread is on the primary host
+    pub primary: bool,
+}
+
+#[derive(SimpleObject)]
+pub struct DeleteFolderResult {
+    pub state: DeckState,
+    /// The page asks the embedded T3 Code to settle them. They stay hidden meanwhile
+    pub settle_threads: Vec<ThreadTarget>,
+}
+
 #[derive(SimpleObject)]
 pub struct PressedKey {
     pub resolution: KeyResolution,
@@ -198,9 +215,22 @@ impl Mutation {
         Ok(feed(context)?.change(Change::Rename { id, title })?)
     }
 
-    /// Deletes a folder. The folders and threads in it move to the directory above
-    async fn delete_folder(&self, context: &Context<'_>, id: String) -> Result<DeckState> {
-        Ok(feed(context)?.change(Change::Delete { id })?)
+    /// Deletes a folder with the folders in it, and names the threads in them that are not settled yet
+    async fn delete_folder(&self, context: &Context<'_>, id: String) -> Result<DeleteFolderResult> {
+        let (state, settle_threads) = feed(context)?.delete_folder(&id)?;
+        Ok(DeleteFolderResult {
+            state,
+            settle_threads,
+        })
+    }
+
+    /// Shows threads of a deleted folder again that T3 Code did not settle
+    async fn clear_settling(
+        &self,
+        context: &Context<'_>,
+        thread_ids: Vec<String>,
+    ) -> Result<DeckState> {
+        Ok(feed(context)?.clear_settling(&thread_ids))
     }
 
     /// Moves a folder with everything in it to the end of a folder, or of Root without a target
@@ -229,7 +259,7 @@ impl Mutation {
         Ok(feed(context)?.change(Change::Reorder { id, down })?)
     }
 
-    /// Moves a thread to a folder, or to Root without a target
+    /// Moves a thread to a folder, or to Root without a target. It stays there from then on
     async fn move_thread(
         &self,
         context: &Context<'_>,
@@ -285,10 +315,7 @@ impl Mutation {
         context: &Context<'_>,
         preferences: crate::config::Preferences,
     ) -> Result<DeckState> {
-        Ok(feed(context)?.edit(|config| {
-            config.preferences = preferences;
-            Ok(())
-        })?)
+        Ok(feed(context)?.save_preferences(preferences)?)
     }
 }
 

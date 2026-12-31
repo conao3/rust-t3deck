@@ -82,6 +82,19 @@ const readShell = (id, text) => {
 /** The RPC messages of a frame. */
 const messagesOf = (data) => [JSON.parse(data)].flat().filter(isObject)
 
+/** Why a thread was not settled. An answer of a host can hold anything, so none of it is repeated. */
+const SETTLE_PROBLEMS = {
+  offline: "Host is not connected",
+  refused: "The host refused, for example because a thread is still running",
+  silent: "The host did not answer",
+  closed: "The connection to the host was lost",
+}
+
+const SETTLE_TIMEOUT_MS = 10_000
+
+/** `WebSocket.OPEN` */
+const SOCKET_OPEN = 1
+
 /**
  * Reports the hosts that T3 Code is connected to, and their threads. The database of T3 Code also
  * holds credentials and its socket addresses carry tickets, so every message is built from named
@@ -98,6 +111,12 @@ export function createHostObserver(scope, post) {
   /** The hosts in the settings of T3 Code. `origins` stays in this page. */
   let hosts = []
   let started = false
+  /** The open sockets that T3 Code sent a request on, in the order of the first one. */
+  let rpcSockets = []
+  /** The own requests without an answer, by id. */
+  const settling = new Map()
+  /** T3 Code counts its ids from 0, and it ignores answers to ids that it does not know. */
+  let lastRequest = 9_000_000_000_000
 
   /** The origin of a socket address, without its path and its query. */
   const originOf = (address) => {
@@ -229,22 +248,87 @@ export function createHostObserver(scope, post) {
     }
   }
 
-  /** Follows the thread list on a socket to a remote host. The deck follows the own host itself. */
+  const ownOrigin = () => originOf(scope.location.origin)
+
+  /** Ends the own requests that a frame of a socket answers. */
+  const receiveAnswers = (socket, data) => {
+    if (typeof data !== "string" || ![...settling.keys()].some((id) => data.includes(id))) return
+    for (const { _tag: tag, requestId, exit } of messagesOf(data)) {
+      const request = tag === "Exit" ? settling.get(String(requestId)) : undefined
+      if (request?.socket !== socket) continue
+      const { _tag: outcome } = exit ?? {}
+      request.finish(outcome === "Success" ? null : SETTLE_PROBLEMS.refused)
+    }
+  }
+
+  /** Settles one thread, and calls `done` with the problem, or with null. */
+  const settleThread = ({ threadId, environmentId, primary }, done) => {
+    const origins = primary === true ? [ownOrigin()] : (enabledHost(environmentId)?.origins ?? [])
+    const rpc = rpcSockets.findLast(
+      ({ origin, socket }) => origins.includes(origin) && socket.readyState === SOCKET_OPEN,
+    )
+    if (!rpc) {
+      done(SETTLE_PROBLEMS.offline)
+      return
+    }
+    lastRequest += 1
+    const id = String(lastRequest)
+    const finish = (problem) => {
+      if (!settling.delete(id)) return
+      clearTimeout(timer)
+      done(problem)
+    }
+    const timer = setTimeout(() => finish(SETTLE_PROBLEMS.silent), SETTLE_TIMEOUT_MS)
+    settling.set(id, { socket: rpc.socket, finish })
+    try {
+      const commandId = `t3deck-settle-${crypto.randomUUID()}`
+      const request = {
+        _tag: "Request",
+        id,
+        tag: "orchestration.dispatchCommand",
+        payload: { type: "thread.settle", commandId, threadId },
+        headers: [],
+      }
+      rpc.send.call(rpc.socket, JSON.stringify(request))
+    } catch {
+      finish(SETTLE_PROBLEMS.closed)
+    }
+  }
+
+  /**
+   * Remembers the sockets for requests, and follows the thread list on those to remote hosts. The
+   * deck follows the own host itself.
+   */
   const watchSocket = (socket, address) => {
     const origin = originOf(address)
-    if (origin === null || origin === originOf(scope.location.origin)) return
+    if (origin === null) return
+    const isRemote = origin !== ownOrigin()
     const requests = new Set()
     const { send } = socket
+    let isRpc = false
     socket.send = function (...args) {
       attempt(() => {
         const [data] = args
-        if (typeof data !== "string" || !data.includes(SUBSCRIBE)) return
+        if (typeof data !== "string") return
+        const subscribes = isRemote && data.includes(SUBSCRIBE)
+        if (!subscribes && (isRpc || !data.includes('"Request"'))) return
         for (const { _tag: tag, tag: method, id } of messagesOf(data)) {
-          if (tag === "Request" && method === SUBSCRIBE) requests.add(JSON.stringify(id))
+          if (tag !== "Request") continue
+          if (!isRpc) rpcSockets.push({ origin, socket, send })
+          isRpc = true
+          if (subscribes && method === SUBSCRIBE) requests.add(JSON.stringify(id))
         }
       })
       return send.apply(this, args)
     }
+    socket.addEventListener("close", () => {
+      rpcSockets = rpcSockets.filter((rpc) => rpc.socket !== socket)
+      for (const request of settling.values()) {
+        if (request.socket === socket) request.finish(SETTLE_PROBLEMS.closed)
+      }
+    })
+    socket.addEventListener("message", ({ data }) => attempt(() => receiveAnswers(socket, data)))
+    if (!isRemote) return
     socket.addEventListener("message", ({ data }) =>
       attempt(() => {
         if (!started || typeof data !== "string") return
@@ -284,6 +368,23 @@ export function createHostObserver(scope, post) {
     start() {
       started = true
       attempt(load)
+    },
+    settleThreads(threads) {
+      const targets = objects(threads).filter(({ threadId }) => typeof threadId === "string")
+      const succeeded = []
+      const failed = []
+      let waiting = targets.length
+      const finish = () => post({ type: "t3deck:settle-result", succeeded, failed })
+      if (waiting === 0) finish()
+      for (const target of targets) {
+        const { threadId } = target
+        settleThread(target, (reason) => {
+          if (reason === null) succeeded.push(threadId)
+          else failed.push({ threadId, reason })
+          waiting -= 1
+          if (waiting === 0) finish()
+        })
+      }
     },
   }
 }

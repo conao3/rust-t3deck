@@ -22,7 +22,7 @@ type Column {
 	"""
 	directoryId: String
 	"""
-	`Root`, the title of the folder, or the name of the level in a closed column
+	The title of the folder, or the name of the level in Root and in a closed column
 	"""
 	title: String!
 	"""
@@ -37,10 +37,18 @@ type Column {
 }
 
 type Config {
+	"""
+	The folder that shows the threads that are neither in Root nor in a folder. Null means Root
+	"""
+	defaultFolderId: String
+	"""
+	Ids of the threads that the user put directly in Root
+	"""
+	threads: [String!]!
 	preferences: Preferences!
 	keybindings: Keybindings!
 	"""
-	The folders in Root. Threads that are in no folder are in Root
+	The folders in Root
 	"""
 	folders: [Folder!]!
 }
@@ -91,6 +99,14 @@ type DeckState {
 	config: Config!
 }
 
+type DeleteFolderResult {
+	state: DeckState!
+	"""
+	The page asks the embedded T3 Code to settle them. They stay hidden meanwhile
+	"""
+	settleThreads: [ThreadTarget!]!
+}
+
 """
 A stored folder with the folders in it.
 """
@@ -119,6 +135,11 @@ type FolderItem {
 	Shown threads only, without those of hosts that are away
 	"""
 	threadCount: Int!
+	"""
+	The shown threads in it and in all folders below it that are not settled. Deleting the folder
+	settles them
+	"""
+	subtreeUnsettledCount: Int!
 }
 
 """
@@ -280,9 +301,13 @@ type Mutation {
 	createFolder(parentId: String, title: String!): DeckState!
 	renameFolder(id: String!, title: String!): DeckState!
 	"""
-	Deletes a folder. The folders and threads in it move to the directory above
+	Deletes a folder with the folders in it, and names the threads in them that are not settled yet
 	"""
-	deleteFolder(id: String!): DeckState!
+	deleteFolder(id: String!): DeleteFolderResult!
+	"""
+	Shows threads of a deleted folder again that T3 Code did not settle
+	"""
+	clearSettling(threadIds: [String!]!): DeckState!
 	"""
 	Moves a folder with everything in it to the end of a folder, or of Root without a target
 	"""
@@ -297,7 +322,7 @@ type Mutation {
 		direction: Int!
 	): DeckState!
 	"""
-	Moves a thread to a folder, or to Root without a target
+	Moves a thread to a folder, or to Root without a target. It stays there from then on
 	"""
 	moveThread(threadId: String!, targetFolderId: String): DeckState!
 	"""
@@ -326,7 +351,8 @@ enum Os {
 
 type Preferences {
 	"""
-	The number of columns, from 2 to 8. Folders below the last one stay stored
+	The number of columns, from 1 to 8. A new one puts everything into a folder `Inbox`, and a
+	removed one takes the only folder of Root away. Other folders below the last column stay stored
 	"""
 	levels: Int!
 	showSettled: Boolean!
@@ -346,7 +372,8 @@ type Preferences {
 
 input PreferencesInput {
 	"""
-	The number of columns, from 2 to 8. Folders below the last one stay stored
+	The number of columns, from 1 to 8. A new one puts everything into a folder `Inbox`, and a
+	removed one takes the only folder of Root away. Other folders below the last column stay stored
 	"""
 	levels: Int!
 	showSettled: Boolean!
@@ -470,6 +497,21 @@ type Thread {
 	The folder of the thread, or null in Root
 	"""
 	folderId: String
+}
+
+"""
+A thread and the host that has it.
+"""
+type ThreadTarget {
+	threadId: String!
+	"""
+	Empty while the environment of the primary host is unknown
+	"""
+	environmentId: String!
+	"""
+	Whether the thread is on the primary host
+	"""
+	primary: Boolean!
 }
 
 """

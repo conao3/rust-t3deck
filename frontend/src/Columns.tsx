@@ -26,8 +26,8 @@ import {
   type Thread,
 } from "./api.ts"
 import { hostAliases } from "./deck.ts"
-import { canDrop, hint, placed, showSlots, type Dragged } from "./folders.ts"
-import { IconButton } from "./ui.tsx"
+import { canDrop, deletionQuestion, hint, placed, showSlots, type Dragged } from "./folders.ts"
+import { ConfirmDialog, IconButton } from "./ui.tsx"
 
 const INDICATORS: Record<Indicator, { label: string; className: string }> = {
   INPUT: { label: "Needs input", className: "bg-tier" },
@@ -183,6 +183,7 @@ function FolderRow(props: {
   drag: DragHandlers
   onSelect: () => void
   onRename: (isRenaming: boolean) => void
+  onDelete: () => void
   apply: (change: Promise<DeckState>) => void
 }) {
   const { folder, apply } = props
@@ -206,7 +207,7 @@ function FolderRow(props: {
     up: () => apply(api.reorderFolder(folder.id, -1)),
     down: () => apply(api.reorderFolder(folder.id, 1)),
     root: () => apply(api.moveFolder(folder.id, null)),
-    delete: () => apply(api.deleteFolder(folder.id)),
+    delete: props.onDelete,
   }
   return (
     <div
@@ -421,12 +422,16 @@ export function Columns(props: {
   apply: (change: Promise<DeckState>) => void
   onOpen: (level: number, thread: Thread) => void
   onToggleLevel: (level: number) => void
+  onDeleteFolder: (id: string) => void
+  /** Tells whether a dialog is open, which takes the keys. */
+  onAsking: (isAsking: boolean) => void
   onDragging: (isDragging: boolean) => void
 }) {
   const { state, apply, onDragging } = props
   const { keybindings, preferences, folders } = state.config
   const [creating, setCreating] = useState<Pick<Column, "level" | "directoryId"> | null>(null)
   const [renaming, setRenaming] = useState<string | null>(null)
+  const [deleting, setDeleting] = useState<string | null>(null)
   // Browsers hide the data of a drag until the drop, so that the place is checked with this.
   const dragged = useRef<Dragged | null>(null)
   const [place, setPlace] = useState<Place | null>(null)
@@ -489,6 +494,18 @@ export function Columns(props: {
     },
   })
 
+  // The question follows the live count, and goes with its folder.
+  const asked = state.columns
+    .flatMap((column) => column.folders)
+    .find((folder) => folder.id === deleting)
+  const isAsking = asked !== undefined
+  const reportAsking = useEffectEvent((next: boolean) => props.onAsking(next))
+  useEffect(() => {
+    if (!isAsking) return undefined
+    reportAsking(true)
+    return () => reportAsking(false)
+  }, [isAsking])
+
   const targets = placed(folders).map(({ folder, titles }) => ({
     id: folder.id,
     label: titles.join(" / "),
@@ -541,13 +558,17 @@ export function Columns(props: {
                   isTarget={place?.kind === "folder" && place.id === folder.id}
                   isNested={directoryId !== null}
                   isLast={index === column.folders.length - 1}
-                  note={level === 1 ? "Add a level in the settings to open this folder" : null}
+                  note={level === 1 ? "Drag this folder to a column on the left to open it" : null}
                   drag={{
                     ...dragSource({ kind: "folder", id: folder.id }),
                     ...dropPlace({ kind: "folder", id: folder.id }, folder.id),
                   }}
                   onSelect={() => apply(api.selectFolder(level, folder.id))}
                   onRename={(isRenaming) => setRenaming(isRenaming ? folder.id : null)}
+                  onDelete={() => {
+                    if (folder.subtreeUnsettledCount > 0) setDeleting(folder.id)
+                    else props.onDeleteFolder(folder.id)
+                  }}
                   apply={apply}
                 />
               ))}
@@ -593,6 +614,20 @@ export function Columns(props: {
           </nav>
         )
       })}
+      {asked && (
+        <ConfirmDialog
+          question={deletionQuestion(asked.title, asked.subtreeUnsettledCount)}
+          action={asked.subtreeUnsettledCount > 0 ? "Delete & settle" : "Delete"}
+          onCancel={() => setDeleting(null)}
+          onConfirm={() => {
+            setDeleting(null)
+            props.onDeleteFolder(asked.id)
+          }}
+        >
+          The folders in it go too. Settled threads are kept: the setting &quot;Show settled
+          threads&quot; lists them.
+        </ConfirmDialog>
+      )}
     </div>
   )
 }

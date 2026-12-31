@@ -1,7 +1,7 @@
 //! The settings file.
 
 use crate::keys::{Keybindings, Os};
-use crate::tree::{Folder, MAX_LEVELS, problem};
+use crate::tree::{self, Folder, MAX_LEVELS, model::Tree};
 use async_graphql::{InputObject, SimpleObject};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
 
-/// The fewest levels: Root, and the folder that is selected there.
-const MIN_LEVELS: u8 = 2;
+/// One column shows Root alone.
+const MIN_LEVELS: u8 = 1;
+/// Root, and the folder that is selected there.
+const DEFAULT_LEVELS: u8 = 2;
 
 /// Browsers keep the settings and the session of T3 Code per origin, so the port should not change.
 pub const DEFAULT_PROXY_PORT: u16 = 4774;
@@ -19,7 +21,8 @@ pub const DEFAULT_PROXY_PORT: u16 = 4774;
 #[graphql(input_name = "PreferencesInput")]
 #[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
 pub struct Preferences {
-    /// The number of columns, from 2 to 8. Folders below the last one stay stored
+    /// The number of columns, from 1 to 8. A new one puts everything into a folder `Inbox`, and a
+    /// removed one takes the only folder of Root away. Other folders below the last column stay stored
     pub levels: u8,
     pub show_settled: bool,
     /// Shrink the columns from level 3 up
@@ -33,7 +36,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            levels: MIN_LEVELS,
+            levels: DEFAULT_LEVELS,
             show_settled: false,
             compact_rails: false,
             toggled_levels: Vec::new(),
@@ -47,11 +50,17 @@ impl Default for Preferences {
 pub struct Config {
     #[graphql(skip)]
     version: u32,
+    /// The folder that shows the threads that are neither in Root nor in a folder. Null means Root
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_folder_id: Option<String>,
+    /// Ids of the threads that the user put directly in Root
+    #[serde(default)]
+    pub threads: Vec<String>,
     #[serde(default)]
     pub preferences: Preferences,
     #[serde(default = "default_keybindings")]
     pub keybindings: Keybindings,
-    /// The folders in Root. Threads that are in no folder are in Root
+    /// The folders in Root
     #[serde(default)]
     pub folders: Vec<Folder>,
 }
@@ -64,9 +73,16 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: VERSION,
+            default_folder_id: Some("inbox".into()),
+            threads: Vec::new(),
             preferences: Preferences::default(),
             keybindings: default_keybindings(),
-            folders: Vec::new(),
+            folders: vec![Folder {
+                id: "inbox".into(),
+                title: "Inbox".into(),
+                threads: Vec::new(),
+                folders: Vec::new(),
+            }],
         }
     }
 }
@@ -81,6 +97,16 @@ pub fn default_path() -> Result<PathBuf, String> {
         .or_else(|| given("HOME").map(|home| home.join(".config")))
         .map(|base| base.join("t3deck/config.toml"))
         .ok_or_else(|| "HOME is not set; give the settings file with --config".to_string())
+}
+
+/// Refuses a number of levels that the sidebar cannot have.
+pub fn check_levels(levels: u8) -> Result<(), String> {
+    if (MIN_LEVELS..=MAX_LEVELS).contains(&levels) {
+        return Ok(());
+    }
+    Err(format!(
+        "The sidebar has from {MIN_LEVELS} to {MAX_LEVELS} levels, not {levels}."
+    ))
 }
 
 impl Config {
@@ -107,18 +133,26 @@ impl Config {
         config.validated().map_err(|problems| problems.join(" "))
     }
 
+    /// Where the user put the folders and threads.
+    pub fn tree(&self) -> Tree {
+        let default_folder_id = self.default_folder_id.as_deref();
+        tree::stored(&self.threads, &self.folders, default_folder_id)
+    }
+
+    pub fn set_tree(&mut self, tree: Tree) {
+        self.threads = tree.threads;
+        self.folders = tree.folders.into_iter().map(Folder::from).collect();
+        self.default_folder_id = tree.default_folder;
+    }
+
     /// The same settings in canonical form, or why they cannot be used.
     pub fn validated(mut self) -> Result<Self, Vec<String>> {
         self.folders.iter_mut().for_each(Folder::normalize);
-        if let Some(problem) = problem(&self.folders) {
+        if let Some(problem) = tree::problem(&self.tree()) {
             return Err(vec![problem]);
         }
         let levels = self.preferences.levels;
-        if !(MIN_LEVELS..=MAX_LEVELS).contains(&levels) {
-            return Err(vec![format!(
-                "The sidebar has from {MIN_LEVELS} to {MAX_LEVELS} levels, not {levels}."
-            )]);
-        }
+        check_levels(levels).map_err(|problem| vec![problem])?;
         self.keybindings = self.keybindings.validated(levels)?;
         let toggled = &mut self.preferences.toggled_levels;
         toggled.retain(|level| (1..=MAX_LEVELS).contains(level));
@@ -158,6 +192,8 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap(), Config::default());
         assert!(!path.exists());
         let mut config = Config {
+            default_folder_id: Some("b".into()),
+            threads: vec!["r".into()],
             folders: vec![Folder {
                 id: "a".into(),
                 title: "A".into(),
@@ -175,9 +211,10 @@ mod tests {
         config.preferences.toggled_levels = vec![2];
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
-        config.preferences.levels = 2;
+        config.preferences.levels = 1;
+        config.default_folder_id = None;
         config.save(&path).unwrap();
-        assert_eq!(Config::load(&path).unwrap().folders, config.folders);
+        assert_eq!(Config::load(&path).unwrap(), config);
         let names = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(names, 1, "no temporary file is left");
     }
@@ -203,15 +240,19 @@ mod tests {
         assert!(config.preferences.show_settled);
         assert_eq!(config.preferences.proxy_port, DEFAULT_PROXY_PORT);
         assert_eq!(config.preferences.levels, 2);
-        assert!(config.folders.is_empty());
+        assert!(config.folders.is_empty() && config.threads.is_empty());
+        assert_eq!(config.default_folder_id, None);
         assert_eq!(config.keybindings, default_keybindings());
         for text in [
             "",
             "version = 2",
             "version = 1\nunknown = 1",
-            "version = 1\n[preferences]\nlevels = 1",
+            "version = 1\n[preferences]\nlevels = 0",
             "version = 1\n[preferences]\nlevels = 9",
             "version = 1\n[[folders]]\nid = \"a\"\ntitle = \"\"",
+            "version = 1\ndefault-folder-id = \"a\"",
+            "version = 1\nthreads = [\"t\", \"t\"]",
+            "version = 1\nthreads = [\"t\"]\n[[folders]]\nid = \"a\"\ntitle = \"A\"\nthreads = [\"t\"]",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }

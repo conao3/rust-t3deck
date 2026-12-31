@@ -1,9 +1,11 @@
 //! Follows the thread list of the primary host, joins it with the remote hosts, and publishes the
 //! result to the deck.
 
-use crate::config::Config;
+use crate::config::{Config, Preferences, check_levels};
+use crate::deck::random_hex;
 use crate::graph::{
-    Connection as Link, ConnectionStatus, DeckSchema, DeckState, PressedKey, state_text,
+    Connection as Link, ConnectionStatus, DeckSchema, DeckState, PressedKey, ThreadTarget,
+    state_text,
 };
 use crate::hosts::{Merged, Primary, RemoteHostInput, Remotes};
 use crate::keys::model::{Action, Direction};
@@ -15,9 +17,10 @@ use crate::upstream::{Upstream, origin_text};
 use async_graphql::SimpleObject;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use t3wire::auth::{Access, explicit_token};
 use t3wire::client::{Client, Connection};
 use t3wire::error::Error;
@@ -30,6 +33,9 @@ const FIRST_BACKOFF: Duration = Duration::from_millis(500);
 const LAST_BACKOFF: Duration = Duration::from_secs(15);
 /// Busy servers send many updates per second, and each publication carries the whole list.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+/// How long the threads of a deleted folder stay hidden while T3 Code settles them. They show again
+/// when it does not answer.
+const SETTLING: Duration = Duration::from_secs(15);
 
 /// The `t3 serve` that the deck follows itself, the primary host.
 #[derive(Debug, Clone, Default, SimpleObject)]
@@ -61,6 +67,8 @@ struct State {
     /// `--show-settled` or `--no-show-settled`, until the user changes the setting
     show_settled: Option<bool>,
     cursor: Cursor,
+    /// The threads of deleted folders that T3 Code is settling, and since when
+    settling: HashMap<String, Instant>,
     revision: u64,
 }
 
@@ -81,18 +89,37 @@ impl State {
         self.server.as_ref()?.environment_id.as_deref()
     }
 
-    fn merged(&self) -> Merged {
-        let primary = Primary {
+    fn primary(&self) -> Primary<'_> {
+        Primary {
             environment_id: self.environment_id().unwrap_or_default(),
             label: self.server.as_ref().map_or("", Server::host),
             shell: &self.shell,
-        };
-        Merged::new(&primary, &self.remotes, self.shows_settled())
+        }
     }
 
-    fn deck<'a>(&'a self, merged: &'a Merged) -> Deck<'a> {
+    fn merged(&self) -> Merged {
+        let shows_settled = self.shows_settled();
+        let is_settling = |id: &str| {
+            let since = self.settling.get(id);
+            !shows_settled && since.is_some_and(|since| since.elapsed() < SETTLING)
+        };
+        Merged::new(&self.primary(), &self.remotes, shows_settled, is_settling)
+    }
+
+    /// Forgets the threads that are settled or gone, and those that took too long.
+    fn prune_settling(&mut self) {
+        if self.settling.is_empty() {
+            return;
+        }
+        let open = Merged::new(&self.primary(), &self.remotes, false, |_| false).threads;
+        let open: HashSet<String> = open.into_iter().map(|thread| thread.id).collect();
+        self.settling
+            .retain(|id, since| since.elapsed() < SETTLING && open.contains(id));
+    }
+
+    fn deck<'a>(&self, merged: &'a Merged) -> Deck<'a> {
         Deck {
-            folders: &self.config.folders,
+            tree: self.config.tree(),
             threads: &merged.threads,
             levels: self.config.preferences.levels,
         }
@@ -152,14 +179,16 @@ impl Feed {
         auto_pair: bool,
         settings: Settings,
     ) -> Self {
+        let levels = settings.config.preferences.levels;
         let state = State {
             link: link(ConnectionStatus::Connecting, None),
             server: None,
             shell: Shell::default(),
             remotes: Remotes::default(),
+            cursor: tree::initial_cursor(settings.config.tree(), levels),
             config: settings.config,
             show_settled: settings.show_settled,
-            cursor: tree::top(),
+            settling: HashMap::new(),
             revision: 0,
         };
         Self {
@@ -212,6 +241,7 @@ impl Feed {
     fn update(&self, change: impl FnOnce(&mut State)) {
         let mut state = self.lock();
         change(&mut state);
+        state.prune_settling();
         state.revision += 1;
         self.changed.notify_one();
     }
@@ -270,14 +300,70 @@ impl Feed {
     /// Changes the folders and stores them.
     pub fn change(&self, change: Change) -> Result<DeckState, EditError> {
         self.edit_with(|config, cursor| {
-            let next = tree::change(&config.folders, change.clone());
-            config.folders = next.map_err(|problem| vec![problem])?;
-            match &change {
-                Change::Create { id, .. } => *cursor = tree::reveal(&config.folders, id),
-                // The folders in it take its place, so that a selection below it stays.
-                Change::Delete { id } => cursor.path.retain(|selected| selected != id),
-                _ => {}
+            let next = tree::change(&config.tree(), change.clone());
+            let next = next.map_err(|problem| vec![problem])?;
+            if let Change::Create { id, .. } = &change {
+                *cursor = tree::reveal(&next, id);
             }
+            config.set_tree(next);
+            Ok(())
+        })
+    }
+
+    /// Deletes a folder with everything in it. The threads that this returns are hidden until T3 Code
+    /// settled them.
+    pub fn delete_folder(&self, id: &str) -> Result<(DeckState, Vec<ThreadTarget>), EditError> {
+        let mut state = self.lock();
+        state.prune_settling();
+        let merged = state.merged();
+        let deck = state.deck(&merged);
+        let (tree, leaving) = deck
+            .delete(id)
+            .map_err(|problem| EditError::Rejected(vec![problem]))?;
+        let primary = state.environment_id().unwrap_or_default();
+        let targets: Vec<_> = leaving
+            .into_iter()
+            .map(|thread| ThreadTarget {
+                thread_id: thread.id.clone(),
+                environment_id: thread.environment_id.clone(),
+                primary: thread.environment_id == primary,
+            })
+            .collect();
+        let mut config = state.config();
+        config.set_tree(tree);
+        let mut cursor = state.cursor.clone();
+        if let Some(index) = cursor.path.iter().position(|selected| selected == id) {
+            cursor.path.truncate(index);
+        }
+        self.store(&mut state, config, cursor)?;
+        let now = Instant::now();
+        let ids = targets.iter().map(|target| target.thread_id.clone());
+        state.settling.extend(ids.map(|id| (id, now)));
+        Ok((self.render(&state, state.merged()), targets))
+    }
+
+    /// Shows threads again that T3 Code did not settle.
+    pub fn clear_settling(&self, thread_ids: &[String]) -> DeckState {
+        let mut state = self.lock();
+        for id in thread_ids {
+            state.settling.remove(id);
+        }
+        state.revision += 1;
+        self.publish_now();
+        self.render(&state, state.merged())
+    }
+
+    /// Stores preferences. Another number of levels adds or removes folders on the left.
+    pub fn save_preferences(&self, preferences: Preferences) -> Result<DeckState, EditError> {
+        self.edit_with(|config, cursor| {
+            let (from, to) = (config.preferences.levels, preferences.levels);
+            let releveled = check_levels(to).and_then(|()| {
+                tree::relevel(config.tree(), cursor.clone(), from, to, random_hex::<6>)
+            });
+            let (tree, next) = releveled.map_err(|problem| vec![problem])?;
+            config.set_tree(tree);
+            config.preferences = preferences;
+            *cursor = next;
             Ok(())
         })
     }
@@ -315,6 +401,12 @@ impl Feed {
         let mut config = state.config();
         let mut cursor = state.cursor.clone();
         change(&mut config, &mut cursor).map_err(EditError::Rejected)?;
+        self.store(&mut state, config, cursor)?;
+        Ok(self.render(&state, state.merged()))
+    }
+
+    /// Checks and stores settings, and applies them afterwards.
+    fn store(&self, state: &mut State, config: Config, cursor: Cursor) -> Result<(), EditError> {
         let config = config.validated().map_err(EditError::Rejected)?;
         // A flag of this run is stored only when the user changes the setting.
         let mut stored = config.clone();
@@ -334,7 +426,16 @@ impl Feed {
             std::mem::replace(shown, next) != next
         });
         self.publish_now();
-        Ok(self.render(&state, state.merged()))
+        Ok(())
+    }
+
+    /// Waits until a thread was hidden for too long.
+    async fn settling_expires(&self) {
+        let since = self.lock().settling.values().min().copied();
+        match since {
+            Some(since) => tokio::time::sleep_until((since + SETTLING).into()).await,
+            None => std::future::pending().await,
+        }
     }
 
     pub async fn publish_once(&self, schema: &DeckSchema) {
@@ -349,7 +450,13 @@ impl Feed {
     /// Publishes changes. Those of the server are joined to at most one publication per interval.
     pub async fn publish(&self, schema: DeckSchema) {
         loop {
-            self.changed.notified().await;
+            tokio::select! {
+                () = self.changed.notified() => {}
+                () = self.settling_expires() => {
+                    self.update(|_| {});
+                    self.changed.notified().await;
+                }
+            }
             tokio::select! {
                 () = tokio::time::sleep(PUBLISH_INTERVAL) => {}
                 () = self.urgent.notified() => {}
@@ -575,34 +682,51 @@ mod tests {
         }
     }
 
+    fn delete(feed: &Feed, id: &str) -> (DeckState, Vec<String>) {
+        let (state, targets) = feed.delete_folder(id).unwrap();
+        let targets = targets.into_iter().map(|target| target.thread_id);
+        (state, targets.collect())
+    }
+
+    fn levels(feed: &Feed, levels: u8) -> Result<DeckState, EditError> {
+        let mut preferences = feed.state().config.preferences;
+        preferences.levels = levels;
+        feed.save_preferences(preferences)
+    }
+
+    /// The titles of the selected folders, from the left.
+    fn selected(state: &DeckState) -> Vec<&str> {
+        let selected = state.columns.iter().filter_map(|column| {
+            let id = column.selected_folder_id.as_ref()?;
+            column.folders.iter().find(|folder| folder.id == *id)
+        });
+        selected.map(|folder| folder.title.as_str()).collect()
+    }
+
     #[test]
     fn keys_reach_folders_and_threads() {
         let directory = tempfile::tempdir().unwrap();
         let feed = feed(&directory);
         let press = |stage, input| feed.press(stage, &input, Some("a".into())).unwrap();
-        // Root is level 2, and its threads have slots although no folder exists.
-        let opened = press(KeyStage::IDLE, digit(2, false, true));
-        assert_eq!(opened.open_thread.as_deref(), Some("b"));
-        assert_eq!(opened.state.focus, 2);
+        // The first start shows all threads in the folder on the right.
+        let state = feed.state();
+        assert_eq!((selected(&state), state.focus), (vec!["Inbox"], 1));
+        let opened = press(KeyStage::IDLE, digit(1, true, false));
+        assert_eq!(opened.open_thread.as_deref(), Some("a"));
         assert_eq!(
-            press(KeyStage::IDLE, digit(1, true, false)).open_thread,
-            None
+            opened.state.columns[1].threads[0].folder_id.as_deref(),
+            Some("inbox")
         );
         create(&feed, None, "work");
         file(&feed, "b", Some("work"));
+        file(&feed, "a", None);
         let state = feed.state();
-        assert_eq!(
-            (ids(&state, 2), ids(&state, 1)),
-            (vec!["a", "c"], vec!["b"])
-        );
+        assert_eq!((ids(&state, 2), ids(&state, 1)), (vec!["a"], vec!["b"]));
+        assert_eq!(state.columns[0].title, "Level 2");
         assert_eq!(state.columns[1].title, "WORK");
+        // The folders take the first slots of Root.
         assert_eq!(
-            state.columns[1].threads[0].folder_id.as_deref(),
-            Some("work")
-        );
-        // The folder takes the first slot of Root.
-        assert_eq!(
-            press(KeyStage::IDLE, digit(2, false, true))
+            press(KeyStage::IDLE, digit(3, false, true))
                 .open_thread
                 .as_deref(),
             Some("a")
@@ -627,50 +751,165 @@ mod tests {
             awaiting: Awaiting::Slot,
             level: 2,
         };
-        assert_eq!(
-            press(slot, digit(3, false, false)).open_thread.as_deref(),
-            Some("c")
-        );
+        let inbox = press(slot, digit(1, false, false));
+        assert_eq!(ids(&inbox.state, 1), ["c"], "unfiled threads stay there");
         // Level 3 has no column, so that its keys stay with T3 Code.
         assert!(
             press(KeyStage::IDLE, digit(1, true, true))
                 .resolution
                 .ignored
         );
-        let state = feed.choose(2, Item::Thread { id: "c".into() });
+        let state = feed.choose(2, Item::Thread { id: "a".into() });
         assert_eq!(state.focus, 2);
     }
 
     #[test]
-    fn folders_keep_a_useful_selection() {
+    fn levels_wrap_and_unwrap_what_the_columns_show() {
         let directory = tempfile::tempdir().unwrap();
         let feed = feed(&directory);
-        let selected = |state: &DeckState| {
-            let ids = state.columns.iter();
-            ids.filter_map(|column| column.selected_folder_id.clone())
-                .collect::<Vec<_>>()
-        };
         create(&feed, None, "work");
-        let state = create(&feed, Some("work"), "front");
-        assert_eq!(selected(&state), ["work", "front"]);
-        assert_eq!(state.focus, 1);
-        file(&feed, "a", Some("front"));
         file(&feed, "b", Some("work"));
-        let state = feed.edit(|config| {
-            config.preferences.levels = 3;
-            Ok(())
-        });
-        let state = state.unwrap();
-        assert_eq!(state.focus, 2, "the same directory stays active");
-        assert_eq!(ids(&state, 1), ["a"]);
-        let state = feed.change(Change::Delete { id: "work".into() }).unwrap();
-        assert_eq!(selected(&state), ["front"]);
-        assert_eq!(ids(&state, 3), ["b", "c"]);
-        assert_eq!(ids(&state, 2), ["a"]);
-        let state = feed.change(Change::Delete { id: "front".into() });
-        assert_eq!(ids(&state.unwrap(), 3), ["a", "b", "c"]);
-        let refused = feed.change(Change::Delete { id: "gone".into() });
-        assert!(matches!(refused, Err(EditError::Rejected(_))));
+        let before = feed.state();
+        let state = levels(&feed, 3).unwrap();
+        assert_eq!(state.columns[0].title, "Level 3");
+        assert_eq!(selected(&state), ["Inbox", "WORK"]);
+        assert_eq!(
+            state.columns[1].directory_id,
+            state.columns[0].selected_folder_id
+        );
+        assert_eq!(state.focus, before.focus);
+        assert_eq!(ids(&state, 1), ["b"]);
+        let titles = |column: &tree::Column| {
+            let titles = column.folders.iter().map(|folder| folder.title.clone());
+            titles.collect::<Vec<_>>()
+        };
+        assert_eq!(titles(&state.columns[1]), ["Inbox", "WORK"]);
+        let state = levels(&feed, 2).unwrap();
+        assert_eq!(state.config, before.config);
+        assert_eq!(selected(&state), ["WORK"]);
+        // Two folders in Root stay with one level, and one level more wraps them.
+        let state = levels(&feed, 1).unwrap();
+        assert_eq!(state.config.folders, before.config.folders);
+        assert_eq!(state.columns.len(), 1);
+        for refused in [0, 9, 255] {
+            let error = levels(&feed, refused).unwrap_err().to_string();
+            assert!(error.contains("from 1 to 8 levels"), "{error}");
+        }
+        create(&feed, Some("work"), "front");
+        let stored = feed.state().config;
+        let error = levels(&feed, 8).unwrap_err().to_string();
+        assert!(error.contains("up to 7 deep"), "{error}");
+        assert_eq!(feed.state().config, stored);
+        assert_eq!(levels(&feed, 6).unwrap().columns.len(), 6);
+    }
+
+    #[test]
+    fn a_single_folder_goes_with_its_level() {
+        let directory = tempfile::tempdir().unwrap();
+        let feed = feed(&directory);
+        let state = levels(&feed, 1).unwrap();
+        assert_eq!(state.config.default_folder_id, None);
+        assert_eq!((ids(&state, 1), state.focus), (vec!["a", "b", "c"], 1));
+        let state = levels(&feed, 2).unwrap();
+        assert_eq!((selected(&state), state.focus), (vec!["Inbox"], 1));
+        assert_eq!(ids(&state, 1), ["a", "b", "c"]);
+    }
+
+    /// The feed hides settled threads, so that it hides those that are about to be settled too.
+    fn hide_settled(feed: &Feed) {
+        feed.update(|state| state.show_settled = Some(false));
+    }
+
+    #[test]
+    fn a_deleted_folder_takes_everything_with_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let feed = feed(&directory);
+        hide_settled(&feed);
+        create(&feed, None, "work");
+        create(&feed, Some("work"), "front");
+        file(&feed, "a", Some("front"));
+        file(&feed, "c", Some("work"));
+        let state = levels(&feed, 3).unwrap();
+        assert_eq!(selected(&state), ["Inbox", "WORK", "FRONT"]);
+        let (state, targets) = delete(&feed, "work");
+        assert_eq!(targets, ["a"], "a settled thread needs nothing");
+        assert_eq!(selected(&state), ["Inbox"]);
+        assert_eq!(state.columns[1].folders.len(), 1);
+        let stored = Config::load(&directory.path().join("config.toml")).unwrap();
+        assert_eq!(stored.folders[0].folders.len(), 1);
+        assert!(matches!(
+            feed.delete_folder("work"),
+            Err(EditError::Rejected(_))
+        ));
+
+        // The unfiled threads go with their folder, and the later ones are in the directory above.
+        let (state, targets) = delete(&feed, "inbox");
+        assert_eq!(targets, ["b"]);
+        let above = state.config.folders[0].id.clone();
+        assert_eq!(state.config.default_folder_id, Some(above.clone()));
+        let state = feed.clear_settling(&["a".into(), "b".into()]);
+        assert_eq!(ids(&state, 2), ["a", "b"]);
+        let (state, targets) = delete(&feed, &above);
+        assert_eq!(targets, ["a", "b"]);
+        assert_eq!(state.config.default_folder_id, None);
+        assert!(state.columns[0].folders.is_empty() && ids(&state, 3).is_empty());
+        assert_eq!(state.focus, 3);
+    }
+
+    #[test]
+    fn threads_stay_hidden_only_while_they_settle() {
+        let directory = tempfile::tempdir().unwrap();
+        let feed = feed(&directory);
+        hide_settled(&feed);
+        assert_eq!(delete(&feed, "inbox").1, ["a", "b"]);
+        let update = |sequence: u64, id: &str, settled: Option<&str>| {
+            let thread = json!({
+                "id": id, "title": id, "status": "completed",
+                "updatedAt": "2026-01-01T00:00:00.000Z", "settledOverride": settled,
+            });
+            let item = json!({
+                "kind": "thread.updated", "sequence": sequence, "location": "active", "thread": thread,
+            });
+            feed.update(|state| state.shell.apply(item));
+        };
+        update(2, "a", None);
+        assert!(ids(&feed.state(), 2).is_empty());
+        update(3, "a", Some("settled"));
+        assert_eq!(feed.lock().settling.len(), 1);
+        update(4, "a", None);
+        assert_eq!(ids(&feed.state(), 2), ["a"], "the user wants it back");
+        let long_ago = Instant::now().checked_sub(SETTLING).unwrap();
+        feed.lock().settling.insert("b".into(), long_ago);
+        assert_eq!(ids(&feed.state(), 2), ["b", "a"]);
+        feed.update(|_| {});
+        assert!(feed.lock().settling.is_empty());
+        // With settled threads in the list, nothing has to hide.
+        feed.update(|state| state.show_settled = Some(true));
+        create(&feed, None, "work");
+        file(&feed, "b", Some("work"));
+        let (state, targets) = delete(&feed, "work");
+        assert_eq!(targets, ["b"]);
+        assert_eq!(ids(&state, 2), ["b", "c", "a"]);
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_does_not_settle_shows_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let feed = Arc::new(feed(&directory));
+        hide_settled(&feed);
+        delete(&feed, "inbox");
+        let soon = Instant::now().checked_sub(SETTLING - Duration::from_millis(300));
+        for since in feed.lock().settling.values_mut() {
+            *since = soon.unwrap();
+        }
+        let mut text = feed.subscribe();
+        let schema = crate::graph::schema(feed.clone());
+        let publisher = feed.clone();
+        let publisher = tokio::spawn(async move { publisher.publish(schema).await });
+        let shows = text.wait_for(|text| text.contains("Newest"));
+        let shows = tokio::time::timeout(Duration::from_secs(5), shows);
+        assert!(shows.await.unwrap().is_ok());
+        publisher.abort();
     }
 
     #[test]
@@ -701,7 +940,7 @@ mod tests {
         };
         feed.sync_remote_hosts(vec![host("beta-id", "r"), host("alpha-id", "stale")]);
         let state = feed.state();
-        assert_eq!(ids(&state, 2), ["a", "r", "b", "c"]);
+        assert_eq!(ids(&state, 1), ["a", "r", "b", "c"]);
         let hosts: Vec<_> = state
             .hosts
             .iter()
@@ -710,7 +949,7 @@ mod tests {
         assert_eq!(hosts, [("alpha", true, 3), ("beta", false, 1)]);
 
         let open = |slot| {
-            let pressed = feed.press(KeyStage::IDLE, &digit(slot, false, true), None);
+            let pressed = feed.press(KeyStage::IDLE, &digit(slot, true, false), None);
             let pressed = pressed.unwrap();
             (pressed.open_thread, pressed.open_environment_id)
         };
@@ -722,15 +961,28 @@ mod tests {
             json!({"kind": "thread.removed", "sequence": 2, "location": "active", "threadId": "r"});
         feed.apply_remote_items("alpha-id", vec![removed.clone()]);
         feed.apply_remote_items("unknown", vec![removed.clone()]);
-        assert_eq!(ids(&feed.state(), 2), ["a", "r", "b", "c"]);
+        assert_eq!(ids(&feed.state(), 1), ["a", "r", "b", "c"]);
         feed.apply_remote_items("beta-id", vec![removed]);
-        assert_eq!(ids(&feed.state(), 2), ["a", "b", "c"]);
+        assert_eq!(ids(&feed.state(), 1), ["a", "b", "c"]);
         // The thread of a host that is away keeps its folder.
         create(&feed, None, "far");
         file(&feed, "r", Some("far"));
         feed.sync_remote_hosts(vec![]);
-        assert_eq!(feed.state().config.folders[0].threads, ["r"]);
+        assert_eq!(feed.state().config.folders[1].threads, ["r"]);
         assert_eq!(feed.state().hosts.len(), 1);
+        // Each thread of a deleted folder is settled on its own host.
+        feed.sync_remote_hosts(vec![host("beta-id", "r")]);
+        file(&feed, "b", Some("far"));
+        let (_, targets) = feed.delete_folder("far").unwrap();
+        let target = |thread: &str, environment: &str, primary| ThreadTarget {
+            thread_id: thread.into(),
+            environment_id: environment.into(),
+            primary,
+        };
+        assert_eq!(
+            targets,
+            [target("r", "beta-id", false), target("b", "alpha-id", true)]
+        );
     }
 
     #[test]
@@ -738,7 +990,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let feed = feed(&directory);
         let path = directory.path().join("config.toml");
-        assert_eq!(ids(&feed.state(), 2), ["a", "b", "c"]);
+        assert_eq!(ids(&feed.state(), 1), ["a", "b", "c"]);
         let state = create(&feed, None, "work");
         assert!(state.config.preferences.show_settled);
         assert!(!Config::load(&path).unwrap().preferences.show_settled);
@@ -746,7 +998,9 @@ mod tests {
             config.preferences.show_settled = false;
             Ok(())
         });
-        assert_eq!(ids(&edited.unwrap(), 2), ["a", "b"]);
+        edited.unwrap();
+        let folder = Item::Folder { id: "inbox".into() };
+        assert_eq!(ids(&feed.choose(2, folder), 1), ["a", "b"]);
         assert!(!*feed.show_settled.borrow());
     }
 

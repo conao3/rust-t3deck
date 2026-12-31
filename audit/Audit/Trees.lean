@@ -29,6 +29,7 @@ end
 
 instance : DecidableEq model.Folder := decideFolder
 
+deriving instance DecidableEq for model.Tree
 deriving instance DecidableEq for model.Directory
 
 def pick {α : Type} (first : α) (rest : List α) : Gen α := do
@@ -89,11 +90,34 @@ def forest : Gen (List model.Folder) := do
 instance (priority := high) : Arbitrary (List model.Folder) where
   arbitrary := forest
 
+/-- Mostly trees that can be stored. The others repeat a thread or miss the folder of the unfiled
+threads. -/
+def tree : Gen model.Tree := do
+  let folders ← forest
+  let threads ← shuffle threadNames
+  let count ← Gen.choose Nat 0 2 (by omega)
+  let free := threads.filter fun thread => !(model.filed folders).contains thread
+  let own := if (← Gen.choose Nat 0 9 (by omega)).val = 0 then threads else free
+  let landing ← match (← Gen.choose Nat 0 9 (by omega)).val with
+    | 0 | 1 => pure none
+    | 2 => pure (some "gone")
+    | _ => pick none ((model.ids folders).map some)
+  pure ⟨own.take count.val, folders, landing⟩
+
+/-- Trees with one folder in Root, which can go. -/
+def single : Gen model.Tree := do
+  let ⟨threads, folders, landing⟩ ← tree
+  let landing ← pick landing [landing, some "top"]
+  pure ⟨[], [⟨"top", "top", threads, folders⟩], landing⟩
+
+instance (priority := high) : Arbitrary model.Tree where
+  arbitrary := do if (← Gen.choose Nat 0 3 (by omega)).val = 0 then single else tree
+
 instance (priority := high) : Arbitrary model.Filer where
   arbitrary := do
     let threads ← shuffle threadNames
     let count ← Gen.choose Nat 0 4 (by omega)
-    pure ⟨← forest, threads.take count.val⟩
+    pure ⟨← tree, threads.take count.val⟩
 
 def somePath : Gen (List String) := do
   let ids ← shuffle folderNames

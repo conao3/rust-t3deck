@@ -13,7 +13,7 @@ import { api, requestPairing, type DeckState } from "./api.ts"
 import { Columns } from "./Columns.tsx"
 import { CONNECTIONS_PATH, showState, threadOf, threadPath, useDeckState } from "./deck.ts"
 import { createInterceptor, type KeyInput, type KeyStage } from "./interceptor.js"
-import { parseBridgeMessage } from "./protocol.ts"
+import { parseBridgeMessage, settleProblem } from "./protocol.ts"
 import { Settings, type KeyListener } from "./Settings.tsx"
 import { ActionButton, FOCUS, IconButton } from "./ui.tsx"
 
@@ -80,7 +80,7 @@ export function App() {
   const [localModifiers, setLocalModifiers] = useState("")
   const [frameModifiers, setFrameModifiers] = useState("")
   const [frameUrl, setFrameUrl] = useState<string | null>(null)
-  const [dialog, setDialog] = useState<"settings" | null>(null)
+  const [dialog, setDialog] = useState<"settings" | "question" | null>(null)
   const [isHidden, setIsHidden] = useState(false)
   const [isDragging, setIsDragging] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
@@ -109,6 +109,32 @@ export function App() {
   const openThread = (environmentId: string | null, id: string) => {
     const path = threadPath(environmentId, id)
     if (path) navigate(path)
+  }
+
+  /** Shows threads again that are not settled, and why. */
+  const restore = async (threadIds: string[], problem: string) => {
+    try {
+      show(await api.clearSettling(threadIds))
+      setFailure(problem)
+    } catch (error) {
+      setFailure(errorText(error))
+    }
+  }
+  const deleteFolder = async (id: string) => {
+    try {
+      const { state: next, settleThreads } = await api.deleteFolder(id)
+      show(next)
+      if (settleThreads.length === 0) return
+      const page = frame.current?.contentWindow
+      if (page && pathname !== null && authenticated) {
+        page.postMessage({ type: "t3deck:settle", threads: settleThreads }, next.proxyOrigin)
+        return
+      }
+      const threadIds = settleThreads.map(({ threadId }) => threadId)
+      await restore(threadIds, "The threads were not settled. T3 Code is not signed in yet.")
+    } catch (error) {
+      setFailure(errorText(error))
+    }
   }
 
   const press = useEffectEvent(async (stage: KeyStage, key: KeyInput) => {
@@ -230,6 +256,12 @@ export function App() {
       case "t3deck:host-stream":
         report(() => api.applyRemoteHostItems(message.environmentId, message.itemsJson))
         break
+      case "t3deck:settle-result": {
+        const { failed } = message
+        const threadIds = failed.map(({ threadId }) => threadId)
+        if (failed.length > 0) void restore(threadIds, settleProblem(failed))
+        break
+      }
       case undefined:
     }
   })
@@ -345,6 +377,8 @@ export function App() {
               apply(api.openThread(level, id))
             }}
             onToggleLevel={toggleLevel}
+            onDeleteFolder={(id) => void deleteFolder(id)}
+            onAsking={(isAsking) => setDialog(isAsking ? "question" : null)}
             onDragging={setIsDragging}
           />
         )}

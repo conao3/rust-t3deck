@@ -34,6 +34,7 @@ export function IconButton({ label, ...props }: ButtonProps & { label: string })
 const TONES = {
   plain: "border border-line data-[hovered]:bg-line",
   primary: "bg-tier font-medium text-ground data-[hovered]:brightness-110",
+  danger: "bg-alert font-medium text-ground data-[hovered]:brightness-110",
 }
 
 export function ActionButton({
@@ -76,6 +77,42 @@ export function DialogFrame(props: {
           <div className="min-h-0 flex-1 overflow-y-auto p-4">{props.children}</div>
           <div className="flex shrink-0 items-center gap-2 border-t border-line px-4 py-2.5">
             {props.footer}
+          </div>
+        </Dialog>
+      </Modal>
+    </ModalOverlay>
+  )
+}
+
+/** Asks before something that cannot be taken back. Escape and the first button keep everything. */
+export function ConfirmDialog(props: {
+  question: string
+  children: ReactNode
+  action: string
+  onConfirm: () => void
+  onCancel: () => void
+}) {
+  return (
+    <ModalOverlay
+      isOpen
+      onOpenChange={(open) => !open && props.onCancel()}
+      className="fixed inset-0 z-10 flex items-center justify-center bg-black/60 p-6"
+    >
+      <Modal className="w-full max-w-sm rounded-lg border border-line bg-panel shadow-2xl">
+        <Dialog role="alertdialog" className="flex flex-col gap-3 p-4 outline-none">
+          <Heading slot="title" className="text-sm font-semibold break-words">
+            {props.question}
+          </Heading>
+          <p className="text-xs text-muted">{props.children}</p>
+          <div className="flex justify-end gap-2">
+            {/* The safe choice comes first for the keyboard. */}
+            {/* oxlint-disable-next-line jsx-a11y/no-autofocus */}
+            <ActionButton autoFocus onPress={props.onCancel}>
+              Cancel
+            </ActionButton>
+            <ActionButton tone="danger" onPress={props.onConfirm}>
+              {props.action}
+            </ActionButton>
           </div>
         </Dialog>
       </Modal>

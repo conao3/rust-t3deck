@@ -125,8 +125,10 @@
 
   window.addEventListener("message", (event) => {
     if (event.source !== window.parent || event.origin !== deckOrigin) return;
-    const { type, path, shortcuts, prefix, columnNav, captureMode } = event.data ?? {};
+    const { type, path, shortcuts, prefix, columnNav, captureMode, threads } =
+      event.data ?? {};
     if (type === "t3deck:navigate" && typeof path === "string") navigate(path);
+    if (type === "t3deck:settle") observer.settleThreads(threads);
     if (type === "t3deck:config") {
       // From now on the deck listens.
       if (!configured) observer.start();

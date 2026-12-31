@@ -12,6 +12,10 @@ export type BridgeMessage =
   | { type: "t3deck:session"; authenticated: boolean }
   | { type: "t3deck:hosts-sync"; hosts: ReportedHost[] }
   | { type: "t3deck:host-stream"; environmentId: string; itemsJson: string[] }
+  | { type: "t3deck:settle-result"; succeeded: string[]; failed: SettleFailure[] }
+
+/** A thread that its host did not settle. */
+export type SettleFailure = { threadId: string; reason: string }
 
 /** A host in the settings of the embedded T3 Code. */
 export type ReportedHost = RemoteHost & { enabled: boolean }
@@ -53,6 +57,22 @@ function parseHost(value: unknown): ReportedHost | null {
   return { environmentId, label, enabled, snapshotJson }
 }
 
+function parseFailure(value: unknown): SettleFailure | null {
+  if (!isFields(value)) return null
+  const { threadId, reason } = value
+  return typeof threadId === "string" && typeof reason === "string" ? { threadId, reason } : null
+}
+
+const isTexts = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string")
+
+/** Tells why threads of a deleted folder show again. */
+export function settleProblem(failed: SettleFailure[]): string {
+  const reasons = [...new Set(failed.map(({ reason }) => reason))].join("; ")
+  const threads = failed.length === 1 ? "1 thread was" : `${failed.length} threads were`
+  return `${threads} not settled: ${reasons}.`
+}
+
 export function parseBridgeMessage(data: unknown): BridgeMessage | null {
   if (!isFields(data)) return null
   switch (data["type"]) {
@@ -85,9 +105,16 @@ export function parseBridgeMessage(data: unknown): BridgeMessage | null {
     }
     case "t3deck:host-stream": {
       const { environmentId, itemsJson } = data
-      if (typeof environmentId !== "string" || !Array.isArray(itemsJson)) return null
-      return itemsJson.every((item) => typeof item === "string")
+      return typeof environmentId === "string" && isTexts(itemsJson)
         ? { type: "t3deck:host-stream", environmentId, itemsJson }
+        : null
+    }
+    case "t3deck:settle-result": {
+      const { succeeded, failed } = data
+      if (!isTexts(succeeded) || !Array.isArray(failed)) return null
+      const failures = failed.map(parseFailure)
+      return failures.every((failure) => failure !== null)
+        ? { type: "t3deck:settle-result", succeeded, failed: failures }
         : null
     }
     default:
