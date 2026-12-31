@@ -1,0 +1,12 @@
+/target/
+/result
+/result-*
+/dist/
+/frontend/dist/
+/frontend/node_modules/
+/node_modules/
+/.leanfran/rust/workspace/.lake/
+/audit/.lake/
+/.direnv/
+*.swp
+.DS_Store
