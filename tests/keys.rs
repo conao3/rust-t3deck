@@ -3,13 +3,15 @@
 
 use serde_json::json;
 use t3deck::keys::{Awaiting, KeyInput, KeyStage, Keybindings, Os, press};
+use t3deck::tree::MAX_LEVELS;
 
 const PATH: &str = "frontend/src/key-vectors.json";
 
-const KEYS: [(&str, &str); 27] = [
+const KEYS: [(&str, &str); 28] = [
     ("Digit1", "1"),
     ("Digit1", "¡"),
     ("Digit1", "&"),
+    ("Digit8", "8"),
     ("Digit9", "("),
     ("Digit0", "0"),
     ("Digit0", "à"),
@@ -37,27 +39,26 @@ const KEYS: [(&str, &str); 27] = [
 ];
 
 fn stages() -> [KeyStage; 3] {
-    let tier = |awaiting, tier| KeyStage { awaiting, tier };
+    let stage = |awaiting, level| KeyStage { awaiting, level };
     [
         KeyStage::IDLE,
-        tier(Awaiting::Tier, 0),
-        tier(Awaiting::Slot, 4),
+        stage(Awaiting::Level, 0),
+        stage(Awaiting::Slot, 4),
     ]
 }
 
 fn custom() -> Keybindings {
     let mut custom = Keybindings::preset(Os::Linux);
-    custom.tiers = vec!["s-".into(), String::new(), "S-".into()];
-    custom.leaf = String::new();
+    custom.levels = vec![String::new(), "s-".into(), String::new(), "S-".into()];
     custom.prefix = "C-/".into();
     custom.next = "M-0".into();
     custom.previous = "C-S-?".into();
     custom.parent = String::new();
-    custom.validated().unwrap()
+    custom.validated(MAX_LEVELS).unwrap()
 }
 
-/// One letter per key: `-` stays with the page, `i` ends in the idle stage, `t` waits for a tier and
-/// a digit waits for a slot of that tier.
+/// One letter per key: `-` stays with the page, `i` ends in the idle stage, `l` waits for a level
+/// and a digit waits for a slot of that level.
 fn outcome(bindings: &Keybindings, stage: KeyStage, input: &KeyInput) -> char {
     let (_, resolution) = press(bindings.keymap().unwrap(), stage, input);
     match resolution.stage {
@@ -67,10 +68,10 @@ fn outcome(bindings: &Keybindings, stage: KeyStage, input: &KeyInput) -> char {
             ..
         } => 'i',
         KeyStage {
-            awaiting: Awaiting::Tier,
+            awaiting: Awaiting::Level,
             ..
-        } => 't',
-        KeyStage { tier, .. } => char::from_digit(tier, 10).unwrap(),
+        } => 'l',
+        KeyStage { level, .. } => char::from_digit(level, 10).unwrap(),
     }
 }
 
@@ -108,7 +109,7 @@ fn the_vectors_of_the_interceptor_are_current() {
         .map(|vector| vector["outcomes"].to_string())
         .collect();
     assert!(
-        ['-', 'i', 't', '0', '5']
+        ['-', 'i', 'l', '1', '5', '8']
             .iter()
             .all(|outcome| all.contains(*outcome))
     );

@@ -1,16 +1,7 @@
 import { describe, expect, test, vi } from "vite-plus/test"
-import { api, requestPairing, type Group, type Keybindings, type Thread } from "./api.ts"
+import { api, requestPairing, type Folder, type Keybindings, type Thread } from "./api.ts"
 import { CONNECTIONS_PATH, hostAliases, threadOf, threadPath } from "./deck.ts"
-import {
-  addGroup,
-  hint,
-  newGroup,
-  placed,
-  removeGroup,
-  shiftGroup,
-  showSlots,
-  updateGroup,
-} from "./groups.ts"
+import { canDrop, hint, placed, showSlots } from "./folders.ts"
 import { createInterceptor } from "./interceptor.js"
 import vectors from "./key-vectors.json"
 import { parseBridgeMessage } from "./protocol.ts"
@@ -42,11 +33,11 @@ const modifierEvent = (
 
 test("every request carries the token of the page", async () => {
   const send = vi.fn<typeof fetch>(async () =>
-    Response.json({ data: { templates: [] }, bootstrapUrl: "http://127.0.0.1:4774/?token=x" }),
+    Response.json({ data: { presets: [] }, bootstrapUrl: "http://127.0.0.1:4774/?token=x" }),
   )
   vi.stubGlobal("fetch", send)
   vi.stubGlobal("document", { querySelector: () => ({ content: "abc" }) })
-  await api.templates()
+  await api.presets()
   await requestPairing()
   vi.unstubAllGlobals()
   expect(send.mock.calls.map(([url]) => url)).toEqual([
@@ -88,7 +79,7 @@ const reach = (stage: number, shortcuts: Shortcuts) => {
 }
 
 describe("interceptor", () => {
-  const stageLetter = { IDLE: () => "i", TIER: () => "t", SLOT: (tier: number) => String(tier) }
+  const stageLetter = { IDLE: () => "i", LEVEL: () => "l", SLOT: (level: number) => String(level) }
 
   test("takes the same keys as the Lean core", () => {
     const names = ["C-", "M-", "S-", "s-"]
@@ -107,11 +98,11 @@ describe("interceptor", () => {
             // The next key reports the stage that this one left.
             interceptor.configure({ ...configOf(shortcuts), captureMode: false })
             const after = interceptor.handle(event("Escape", "Escape"))
-            const { awaiting, tier } = after?.key
+            const { awaiting, level } = after?.key
               ? after.stage
-              : { awaiting: "IDLE" as const, tier: 0 }
+              : { awaiting: "IDLE" as const, level: 0 }
             count += 1
-            return stageLetter[awaiting](tier)
+            return stageLetter[awaiting](level)
           })
           expect(actual.join(""), `${stage} ${code} ${key}`).toBe(expected)
         })
@@ -124,14 +115,21 @@ describe("interceptor", () => {
     const { interceptor } = intercept()
     const fields = { ctrl: true, alt: false, shift: false, meta: false, altGraph: false }
     expect(interceptor.handle(event("KeyX", "x", "C-"))).toEqual({
-      stage: { awaiting: "IDLE", tier: 0 },
+      stage: { awaiting: "IDLE", level: 0 },
       key: { code: "KeyX", key: "x", ...fields },
     })
-    expect(interceptor.handle(event("Digit2", "2"))).toMatchObject({ stage: { awaiting: "TIER" } })
+    expect(interceptor.handle(event("Digit2", "2"))).toMatchObject({ stage: { awaiting: "LEVEL" } })
     expect(interceptor.handle(event("Digit3", "3"))).toMatchObject({
-      stage: { awaiting: "SLOT", tier: 2 },
+      stage: { awaiting: "SLOT", level: 2 },
     })
     expect(interceptor.handle(event("Digit3", "3"))).toBeNull()
+  })
+
+  test.each(["0", "9"])("ends a sequence at %s, which names no level", (digit) => {
+    const { interceptor } = intercept()
+    interceptor.handle(event("KeyX", "x", "C-"))
+    expect(interceptor.handle(event(`Digit${digit}`, digit))).toHaveProperty("key")
+    expect(interceptor.reset()).toBe(false)
   })
 
   test("swallows held keys, but repeats movements", () => {
@@ -179,53 +177,62 @@ describe("interceptor", () => {
   })
 })
 
-const group = (id: string, groups: Group[] = []): Group => ({
+const folder = (id: string, folders: Folder[] = []): Folder => ({
   id,
   title: id.toUpperCase(),
-  kind: "MANUAL",
-  rule: null,
-  threads: [],
-  splits: [],
-  groups,
+  folders,
 })
 
-const outline = (groups: Group[]): string =>
-  groups.map(({ id, groups: below }) => id + (below?.length ? `(${outline(below)})` : "")).join(" ")
+describe("folders", () => {
+  const tree = [folder("a", [folder("b", [folder("c")]), folder("d")]), folder("e")]
 
-describe("tree editing", () => {
-  const tree = [group("a", [group("b", [group("c")]), group("d")]), group("e")]
-
-  test("lists groups with their tiers", () => {
-    expect(placed(tree).map(({ depth, titles }) => [depth, titles.join("/")])).toEqual([
-      [1, "A"],
-      [2, "A/B"],
-      [3, "A/B/C"],
-      [2, "A/D"],
-      [1, "E"],
+  test("are listed with their paths", () => {
+    expect(placed(tree).map(({ titles }) => titles.join(" / "))).toEqual([
+      "A",
+      "A / B",
+      "A / B / C",
+      "A / D",
+      "E",
     ])
   })
 
-  test("changes one group at any depth", () => {
-    expect(outline(addGroup(tree, "c", group("x")))).toBe("a(b(c(x)) d) e")
-    expect(outline(addGroup(tree, null, group("x")))).toBe("a(b(c) d) e x")
-    expect(outline(removeGroup(tree, "b"))).toBe("a(d) e")
-    expect(outline(shiftGroup(tree, "d", -1))).toBe("a(d b(c)) e")
-    expect(outline(shiftGroup(tree, "e", 1))).toBe("a(b(c) d) e")
-    expect(placed(updateGroup(tree, "c", { title: "New" }))[2]?.group.title).toBe("New")
-    expect(outline(tree)).toBe("a(b(c) d) e")
+  test("take a thread from every other directory", () => {
+    const thread = { kind: "thread", id: "t", folderId: "b" } as const
+    expect([null, "a", "b", "c"].map((id) => canDrop(tree, thread, id))).toEqual([
+      true,
+      true,
+      false,
+      true,
+    ])
+    expect(canDrop(tree, { ...thread, folderId: null }, null)).toBe(false)
   })
 
-  test("new groups have their own ids", () => {
-    expect(newGroup().id).toMatch(/^[0-9a-f]{12}$/)
-    expect(newGroup().id).not.toBe(newGroup().id)
+  test("take a folder that does not hold them", () => {
+    const targets = [null, "a", "b", "c", "d", "e"]
+    const allowed = (id: string) =>
+      targets.filter((target) => canDrop(tree, { kind: "folder", id }, target))
+    expect(allowed("a")).toEqual(["e"])
+    expect(allowed("b")).toEqual([null, "d", "e"])
+    expect(allowed("c")).toEqual([null, "a", "d", "e"])
+    expect(allowed("e")).toEqual(["a", "b", "c", "d"])
+    expect(allowed("gone")).toEqual([])
+  })
+
+  test("nest up to seven deep", () => {
+    const names = ["f1", "f2", "f3", "f4", "f5", "f6", "f7"]
+    const deep = names.reduceRight<Folder[]>((below, id) => [folder(id, below)], [])
+    const all = [...deep, folder("one"), folder("two", [folder("below")])]
+    expect(canDrop(all, { kind: "folder", id: "one" }, "f6")).toBe(true)
+    expect(canDrop(all, { kind: "folder", id: "one" }, "f7")).toBe(false)
+    expect(canDrop(all, { kind: "folder", id: "two" }, "f5")).toBe(true)
+    expect(canDrop(all, { kind: "folder", id: "two" }, "f6")).toBe(false)
   })
 })
 
 describe("hint", () => {
   const keybindings: Keybindings = {
     os: "LINUX",
-    tiers: ["M-", ""],
-    leaf: "C-",
+    levels: ["C-", "M-", ""],
     prefix: "C-x",
     next: "",
     previous: "",
@@ -234,51 +241,24 @@ describe("hint", () => {
   }
 
   test("prefers modifiers over the prefix", () => {
-    expect([1, 2, 7, 0].map((tier) => hint(keybindings, tier))).toEqual([
-      "M-",
-      "C-x 2",
-      "C-x 7",
+    expect([1, 2, 3, 7].map((level) => hint(keybindings, level))).toEqual([
       "C-",
+      "M-",
+      "C-x 3",
+      "C-x 7",
     ])
-    expect(hint({ ...keybindings, prefix: "" }, 2)).toBeNull()
+    expect(hint({ ...keybindings, prefix: "" }, 3)).toBeNull()
   })
 
-  test("shows slot numbers only for matching held modifiers or pending prefix tier", () => {
-    const bindings: Keybindings = {
-      ...keybindings,
-      tiers: ["M-", "M-C-", ""],
-      leaf: "C-",
-    }
-    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "", null))).toEqual([
-      false,
-      false,
-      false,
-      false,
-    ])
-    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "C-", null))).toEqual([
-      true,
-      false,
-      false,
-      false,
-    ])
-    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "M-", null))).toEqual([
-      false,
-      true,
-      false,
-      false,
-    ])
-    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "C-M-", null))).toEqual([
-      false,
-      false,
-      true,
-      false,
-    ])
-    expect([0, 1, 2, 3].map((tier) => showSlots(bindings, tier, "", 3))).toEqual([
-      false,
-      false,
-      false,
-      true,
-    ])
+  test("shows slot numbers only for matching held modifiers or a pending prefix level", () => {
+    const bindings: Keybindings = { ...keybindings, levels: ["C-", "M-", "M-C-", ""] }
+    const shown = (held: string, pending: number | null) =>
+      [1, 2, 3, 4].filter((level) => showSlots(bindings, level, held, pending))
+    expect(shown("", null)).toEqual([])
+    expect(shown("C-", null)).toEqual([1])
+    expect(shown("M-", null)).toEqual([2])
+    expect(shown("C-M-", null)).toEqual([3])
+    expect(shown("", 4)).toEqual([4])
   })
 })
 
@@ -298,9 +278,12 @@ describe("thread routes", () => {
     indicator: "IDLE",
     pinned: false,
     settled: false,
-    groupId: null,
+    folderId: null,
   }
-  const state = { hosts: [deckHost("env", "alpha"), deckHost("far", "beta")], threads: [thread] }
+  const state = {
+    hosts: [deckHost("env", "alpha"), deckHost("far", "beta")],
+    columns: [{ threads: [] }, { threads: [thread] }],
+  }
 
   test("name the host of the thread and are read back", () => {
     for (const environmentId of ["env", "far"]) {
@@ -346,7 +329,7 @@ describe("thread routes", () => {
 
 describe("parseBridgeMessage", () => {
   const key = { code: "KeyX", key: "x", ctrl: true, alt: false, shift: false, meta: false }
-  const stage = { awaiting: "SLOT", tier: 3 }
+  const stage = { awaiting: "SLOT", level: 3 }
 
   test.each([
     { type: "t3deck:ready" },
@@ -376,7 +359,7 @@ describe("parseBridgeMessage", () => {
     { type: "other" },
     { type: "t3deck:location" },
     { type: "t3deck:key", key },
-    { type: "t3deck:key", stage: { awaiting: "SLOT", tier: 10 }, key },
+    { type: "t3deck:key", stage: { awaiting: "SLOT", level: 9 }, key },
     { type: "t3deck:key", stage, key: { code: 1, key: "x" } },
     { type: "t3deck:modifiers", modifiers: "M-C-" },
     { type: "t3deck:modifiers", modifiers: 1 },

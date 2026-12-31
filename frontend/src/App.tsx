@@ -2,7 +2,6 @@ import { useQueryClient } from "@tanstack/react-query"
 import {
   Keyboard,
   Link2,
-  ListTree,
   PanelLeftClose,
   PanelLeftOpen,
   Server,
@@ -16,7 +15,6 @@ import { CONNECTIONS_PATH, showState, threadOf, threadPath, useDeckState } from 
 import { createInterceptor, type KeyInput, type KeyStage } from "./interceptor.js"
 import { parseBridgeMessage } from "./protocol.ts"
 import { Settings, type KeyListener } from "./Settings.tsx"
-import { TreeEditor } from "./TreeEditor.tsx"
 import { ActionButton, FOCUS, IconButton } from "./ui.tsx"
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -55,12 +53,11 @@ function Status({ state }: { state: DeckState | null }) {
 }
 
 function Breadcrumb({ state }: { state: DeckState | null }) {
-  const titles = (state?.columns ?? []).flatMap((column) => {
-    const group = column.selected ? column.groups[column.selected - 1] : undefined
-    return group ? [group.title] : []
-  })
+  const titles = (state?.columns ?? []).flatMap(({ folders, selectedFolderId }) =>
+    folders.filter(({ id }) => id === selectedFolderId).map(({ title }) => title),
+  )
   return (
-    <span aria-label="Selected groups" className="min-w-0 truncate font-medium">
+    <span aria-label="Selected folders" className="min-w-0 truncate font-medium">
       {titles.join(" / ")}
     </span>
   )
@@ -79,12 +76,13 @@ export function App() {
   const [authenticated, setAuthenticated] = useState<boolean | null>(null)
   const [captured, setCaptured] = useState<string | null>(null)
   const [pending, setPending] = useState<string[]>([])
-  const [pendingTier, setPendingTier] = useState<number | null>(null)
+  const [pendingLevel, setPendingLevel] = useState<number | null>(null)
   const [localModifiers, setLocalModifiers] = useState("")
   const [frameModifiers, setFrameModifiers] = useState("")
   const [frameUrl, setFrameUrl] = useState<string | null>(null)
-  const [dialog, setDialog] = useState<"tree" | "settings" | null>(null)
+  const [dialog, setDialog] = useState<"settings" | null>(null)
   const [isHidden, setIsHidden] = useState(false)
+  const [isDragging, setIsDragging] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [isPairing, setIsPairing] = useState(false)
 
@@ -122,12 +120,12 @@ export function App() {
       setPending((notations) =>
         next.awaiting === "IDLE" ? [] : [...(stage.awaiting === "IDLE" ? [] : notations), notation],
       )
-      setPendingTier(next.awaiting === "SLOT" ? next.tier : null)
+      setPendingLevel(next.awaiting === "SLOT" ? next.level : null)
       show(pressed.state)
       if (pressed.openThread) openThread(pressed.openEnvironmentId, pressed.openThread)
     } catch (error) {
       setPending([])
-      setPendingTier(null)
+      setPendingLevel(null)
       setFailure(errorText(error))
     }
   })
@@ -216,7 +214,7 @@ export function App() {
         break
       case "t3deck:prefix-cancel":
         setPending([])
-        setPendingTier(null)
+        setPendingLevel(null)
         break
       case "t3deck:session":
         setAuthenticated(message.authenticated)
@@ -246,7 +244,7 @@ export function App() {
       clear()
       if (interceptor.reset()) {
         setPending([])
-        setPendingTier(null)
+        setPendingLevel(null)
       }
     }
     window.addEventListener("keydown", keydown, { capture: true })
@@ -270,12 +268,12 @@ export function App() {
     return () => void testers.current.delete(listener)
   }, [])
 
-  const toggleTier = (tier: number) => {
+  const toggleLevel = (level: number) => {
     if (!state) return
     const { preferences } = state.config
-    const toggled = new Set(preferences.toggledTiers)
-    if (!toggled.delete(tier)) toggled.add(tier)
-    apply(api.savePreferences({ ...preferences, toggledTiers: [...toggled] }))
+    const toggled = new Set(preferences.toggledLevels)
+    if (!toggled.delete(level)) toggled.add(level)
+    apply(api.savePreferences({ ...preferences, toggledLevels: [...toggled] }))
   }
 
   return (
@@ -329,9 +327,6 @@ export function App() {
               {state?.hosts.length ?? 0}
             </Button>
           </span>
-          <IconButton label="Edit groups" isDisabled={!state} onPress={() => setDialog("tree")}>
-            <ListTree aria-hidden className="size-4" />
-          </IconButton>
           <IconButton label="Settings" isDisabled={!state} onPress={() => setDialog("settings")}>
             <Gear aria-hidden className="size-4" />
           </IconButton>
@@ -343,14 +338,14 @@ export function App() {
             state={state}
             openThread={threadOf(state, pathname)}
             heldModifiers={shownModifiers}
-            pendingTier={dialog ? null : pendingTier}
-            onSelect={(tier, id) => apply(api.selectItem(tier, id))}
-            onOpen={({ environmentId, id }) => {
+            pendingLevel={dialog ? null : pendingLevel}
+            apply={apply}
+            onOpen={(level, { environmentId, id }) => {
               openThread(environmentId, id)
-              apply(api.selectItem(0, id))
+              apply(api.openThread(level, id))
             }}
-            onMove={(threadId, groupId) => apply(api.moveThread(threadId, groupId))}
-            onToggleTier={toggleTier}
+            onToggleLevel={toggleLevel}
+            onDragging={setIsDragging}
           />
         )}
         {state && (
@@ -359,26 +354,19 @@ export function App() {
             title="T3 Code"
             src={frameUrl ?? `${state.proxyOrigin}/`}
             allow="clipboard-read; clipboard-write; microphone; fullscreen"
-            className="min-w-0 flex-1 border-0"
+            // T3 Code would take what is dragged over it.
+            className={`min-w-0 flex-1 border-0 ${isDragging ? "pointer-events-none" : ""}`}
           />
         )}
       </div>
       {state && (
-        <>
-          <TreeEditor
-            isOpen={dialog === "tree"}
-            state={state}
-            onSaved={show}
-            onClose={() => setDialog(null)}
-          />
-          <Settings
-            isOpen={dialog === "settings"}
-            state={state}
-            listen={listen}
-            onSaved={show}
-            onClose={() => setDialog(null)}
-          />
-        </>
+        <Settings
+          isOpen={dialog === "settings"}
+          state={state}
+          listen={listen}
+          onSaved={show}
+          onClose={() => setDialog(null)}
+        />
       )}
     </div>
   )

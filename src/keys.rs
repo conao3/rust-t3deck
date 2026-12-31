@@ -1,8 +1,9 @@
 //! Keybindings: notation, key events, conflicts and the prefix chord.
 
 use crate::number;
+use crate::tree::MAX_LEVELS;
 use async_graphql::{Enum, InputObject, SimpleObject};
-use model::{Action, Chord, Command, Direction, Keymap, Modifiers, Stage, Target};
+use model::{Action, Chord, Command, Direction, Keymap, Modifiers, Stage};
 use serde::{Deserialize, Serialize};
 
 leanfran::lean! {
@@ -219,27 +220,23 @@ leanfran::lean! {
 
     /-! Keymaps. -/
 
-    inductive Target where
-      /-- A group column, counted from 1. -/
-      | group (tier : Nat)
-      /-- The thread column. -/
-      | thread
-      deriving DecidableEq, Repr
+    /-- The highest level that keys can name. -/
+    def lastLevel : Nat := 8
 
     inductive Direction where
       | next | previous | parent | child
       deriving DecidableEq, Repr
 
     inductive Command where
-      | jump (target : Target)
+      /-- Names a level. Level 1 is the column on the right. -/
+      | jump (level : Nat)
       | leader
       | move (direction : Direction)
       deriving DecidableEq, Repr
 
-    /-- `none` leaves a tier to the prefix chord. -/
+    /-- The modifiers of the levels start with level 1. `none` leaves a level to the prefix chord. -/
     structure Keymap where
-      tiers : List (Option Modifiers)
-      leaf : Option Modifiers
+      levels : List (Option Modifiers)
       leader : Option Chord
       next : Option Chord
       previous : Option Chord
@@ -252,20 +249,15 @@ leanfran::lean! {
       stroke : Stroke
       deriving DecidableEq, Repr
 
-    def digitBinding (target : Target) (modifiers : Option Modifiers) : List Binding :=
-      match modifiers with
-      | some m => [⟨.jump target, ⟨m, .digits⟩⟩]
-      | none => []
-
     def chordBinding (command : Command) (chord : Option Chord) : List Binding :=
       match chord with
       | some c => [⟨command, ⟨c.modifiers, .char c.key⟩⟩]
       | none => []
 
-    def tierBindings (tier : Nat) : List (Option Modifiers) → List Binding
+    def levelBindings (level : Nat) : List (Option Modifiers) → List Binding
       | [] => []
-      | some m :: rest => ⟨.jump (.group tier), ⟨m, .digits⟩⟩ :: tierBindings (tier + 1) rest
-      | none :: rest => tierBindings (tier + 1) rest
+      | some m :: rest => ⟨.jump level, ⟨m, .digits⟩⟩ :: levelBindings (level + 1) rest
+      | none :: rest => levelBindings (level + 1) rest
 
     def moveChord (keymap : Keymap) : Direction → Option Chord
       | .next => keymap.next
@@ -276,8 +268,7 @@ leanfran::lean! {
     def directions : List Direction := [.next, .previous, .parent, .child]
 
     def bindings (keymap : Keymap) : List Binding :=
-      tierBindings 1 keymap.tiers ++ digitBinding .thread keymap.leaf
-        ++ chordBinding .leader keymap.leader
+      levelBindings 1 keymap.levels ++ chordBinding .leader keymap.leader
         ++ directions.flatMap fun direction => chordBinding (.move direction) (moveChord keymap direction)
 
     /-- Two commands on one stroke. -/
@@ -350,9 +341,9 @@ leanfran::lean! {
 
     inductive Stage where
       | idle
-      /-- After the prefix chord: 1 to 9 names a group column and 0 the threads. -/
-      | awaitingTier
-      | awaitingSlot (target : Target)
+      /-- After the prefix chord: 1 to 8 names a level. -/
+      | awaitingLevel
+      | awaitingSlot (level : Nat)
       deriving DecidableEq, Repr
 
     inductive Action where
@@ -360,7 +351,7 @@ leanfran::lean! {
       | ignore
       | wait
       | cancel
-      | select (target : Target) (slot : Nat)
+      | select (level slot : Nat)
       | move (direction : Direction)
       deriving DecidableEq, Repr
 
@@ -370,7 +361,9 @@ leanfran::lean! {
 
     def isModifierKey (key : String) : Bool := modifierKeys.contains key
 
-    def tierTarget (digit : Nat) : Target := if digit = 0 then .thread else .group digit
+    /-- The level that a digit names. -/
+    def levelOf (digit : Nat) : Option Nat :=
+      if 1 ≤ digit ∧ digit ≤ lastLevel then some digit else none
 
     /-- One `keydown`. Pressing a modifier alone changes nothing, so `C-x` can be released in any
     order. -/
@@ -380,20 +373,20 @@ leanfran::lean! {
         match stage with
         | .idle =>
           match (strokeOf input).bind (lookup (bindings keymap)) with
-          | some (.jump target) =>
+          | some (.jump level) =>
             match slot input with
-            | some slot => (.idle, .select target slot)
+            | some slot => (.idle, .select level slot)
             | none => (.idle, .ignore)
-          | some .leader => (.awaitingTier, .wait)
+          | some .leader => (.awaitingLevel, .wait)
           | some (.move direction) => (.idle, .move direction)
           | none => (.idle, .ignore)
-        | .awaitingTier =>
-          match digit input with
-          | some digit => (.awaitingSlot (tierTarget digit), .wait)
+        | .awaitingLevel =>
+          match (digit input).bind levelOf with
+          | some level => (.awaitingSlot level, .wait)
           | none => (.idle, .cancel)
-        | .awaitingSlot target =>
+        | .awaitingSlot level =>
           match slot input with
-          | some slot => (.idle, .select target slot)
+          | some slot => (.idle, .select level slot)
           | none => (.idle, .cancel)
 
     /-- The key of a digit on the physical number row. -/
@@ -439,7 +432,7 @@ leanfran::lean! {
     def remaining : Stage → Nat
       | .idle => 0
       | .awaitingSlot _ => 1
-      | .awaitingTier => 2
+      | .awaitingLevel => 2
 
     /-- A started sequence ends after at most two more keys, whatever they are. -/
     theorem sequence_ends (keymap : Keymap) (stage : Stage) (input : KeyInput) :
@@ -449,8 +442,8 @@ leanfran::lean! {
       . simp [hk]
       . cases stage with
         | idle => simp
-        | awaitingTier => left; simp only [step, hk]; cases digit input <;> simp [remaining]
-        | awaitingSlot target => left; simp only [step, hk]; cases slot input <;> simp [remaining]
+        | awaitingLevel => left; simp only [step, hk]; cases (digit input).bind levelOf <;> simp [remaining]
+        | awaitingSlot level => left; simp only [step, hk]; cases slot input <;> simp [remaining]
 
     def run (keymap : Keymap) (stage : Stage) : List KeyInput → List Action
       | [] => []
@@ -552,33 +545,47 @@ leanfran::lean! {
       exact h.1
 
     /-- With a table free of conflicts, the prefix chord and two digits reach every slot of every
-    column, also those without a modifier of their own. -/
-    theorem prefix_dispatch (keymap : Keymap) (tier : Fin 10) (n : Fin 9) (modifiers : Modifiers)
+    level, also of those without modifiers of their own. The digits 0 and 9 name no level and cancel. -/
+    theorem prefix_dispatch (keymap : Keymap) (first : Fin 10) (n : Fin 9) (modifiers : Modifiers)
         (hk : keymap.leader.all isChord = true) (hc : conflicts (bindings keymap) = []) :
         keymap.leader.all (fun chord =>
-          run keymap .idle [charInput chord.key chord.modifiers, digitInput tier "" modifiers,
-              digitInput n.succ "" modifiers]
-            = [.wait, .wait, .select (tierTarget tier.val) (n.val + 1)]) = true := by
+          run keymap .idle [charInput chord.key chord.modifiers, digitInput first "" modifiers]
+            = [.wait, if first.val = 0 ∨ first.val = 9 then .cancel else .wait]
+          && (first.val = 0 || first.val = 9
+            || run keymap .idle [charInput chord.key chord.modifiers, digitInput first "" modifiers,
+                digitInput n.succ "" modifiers]
+              = [.wait, .wait, .select first.val (n.val + 1)])) = true := by
       cases hl : keymap.leader with
       | none => rfl
       | some chord =>
         simp only [hl, Option.all_some] at hk
-        simp only [Option.all_some, decide_eq_true_eq]
         have hm : (⟨.leader, ⟨chord.modifiers, .char chord.key⟩⟩ : Binding) ∈ bindings keymap := by
           simp [bindings, hl, chordBinding]
         have hb := lookup_every_binding _ hc _ hm
         have empty : isModifierKey "" = false := by decide
-        have h1 : step keymap .idle (charInput chord.key chord.modifiers) = (.awaitingTier, .wait) := by
+        have h1 : step keymap .idle (charInput chord.key chord.modifiers) = (.awaitingLevel, .wait) := by
           simp only [step, strokeOf_charInput chord hk, Option.bind_some, hb]
           simp only [charInput, char_not_modifierKey, Bool.false_eq_true, ite_false]
-        have h2 : step keymap .awaitingTier (digitInput tier "" modifiers)
-            = (.awaitingSlot (tierTarget tier.val), .wait) := by
-          simp [step, digit_physical, show (digitInput tier "" modifiers).key = "" from rfl, empty]
-        have h3 : step keymap (.awaitingSlot (tierTarget tier.val)) (digitInput n.succ "" modifiers)
-            = (.idle, .select (tierTarget tier.val) (n.val + 1)) := by
+        have h2 : step keymap .awaitingLevel (digitInput first "" modifiers)
+            = if first.val = 0 ∨ first.val = 9 then (.idle, .cancel)
+              else (.awaitingSlot first.val, .wait) := by
+          have level : levelOf first.val
+              = if first.val = 0 ∨ first.val = 9 then none else some first.val := by
+            revert first; decide
+          simp only [step, digit_physical, Option.bind_some, level]
+          simp only [show (digitInput first "" modifiers).key = "" from rfl, empty]
+          by_cases h : first.val = 0 ∨ first.val = 9
+          . rw [ite_eq_left h, ite_eq_left h]; rfl
+          . rw [ite_eq_right h, ite_eq_right h]; rfl
+        have h3 : step keymap (.awaitingSlot first.val) (digitInput n.succ "" modifiers)
+            = (.idle, .select first.val (n.val + 1)) := by
           simp only [step, slot_digitInput]
           simp [show (digitInput n.succ "" modifiers).key = "" from rfl, empty]
-        simp only [run, h1, h2, h3]
+        by_cases h : first.val = 0 ∨ first.val = 9
+        . simp only [h, ite_true] at h2
+          rcases h with h | h <;> simp [run, h1, h2, h]
+        . simp only [h, ite_false] at h2
+          simp only [Option.all_some, run, h1, h2, h3, h, ite_false, decide_true, Bool.or_true, Bool.and_self]
 
     /-- The movement chords do what they are named after. -/
     theorem move_dispatch (keymap : Keymap) (direction : Direction)
@@ -600,23 +607,23 @@ leanfran::lean! {
         simp only [step, strokeOf_charInput chord hk, Option.bind_some, hb]
         simp only [charInput, char_not_modifierKey, Bool.false_eq_true, ite_false]
 
-    theorem tierBindings_mem (tiers : List (Option Modifiers)) (start index : Nat) (m : Modifiers)
-        (h : tiers[index]? = some (some m)) :
-        (⟨.jump (.group (start + index)), ⟨m, .digits⟩⟩ : Binding) ∈ tierBindings start tiers := by
-      induction tiers generalizing start index with
+    theorem levelBindings_mem (levels : List (Option Modifiers)) (start index : Nat) (m : Modifiers)
+        (h : levels[index]? = some (some m)) :
+        (⟨.jump (start + index), ⟨m, .digits⟩⟩ : Binding) ∈ levelBindings start levels := by
+      induction levels generalizing start index with
       | nil => simp at h
       | cons first rest ih =>
         cases index with
-        | zero => simp at h; subst h; simp [tierBindings]
+        | zero => simp at h; subst h; simp [levelBindings]
         | succ index =>
           have := ih (start + 1) index (by simpa using h)
           rw [show start + 1 + index = start + (index + 1) by omega] at this
-          cases first <;> simp [tierBindings, this]
+          cases first <;> simp [levelBindings, this]
 
-    theorem jump_dispatch (keymap : Keymap) (target : Target) (m : Modifiers) (n : Fin 9)
-        (hm : (⟨.jump target, ⟨m, .digits⟩⟩ : Binding) ∈ bindings keymap)
+    theorem jump_dispatch (keymap : Keymap) (level : Nat) (m : Modifiers) (n : Fin 9)
+        (hm : (⟨.jump level, ⟨m, .digits⟩⟩ : Binding) ∈ bindings keymap)
         (hc : conflicts (bindings keymap) = []) :
-        step keymap .idle (digitInput n.succ "" m) = (.idle, .select target (n.val + 1)) := by
+        step keymap .idle (digitInput n.succ "" m) = (.idle, .select level (n.val + 1)) := by
       have hb := lookup_every_binding _ hc _ hm
       have empty : isModifierKey "" = false := by decide
       have hs : strokeOf (digitInput n.succ "" m) = some ⟨m, .digits⟩ := by
@@ -625,65 +632,52 @@ leanfran::lean! {
       simp only [step, hs, Option.bind_some, hb, slot_digitInput]
       simp [show (digitInput n.succ "" m).key = "" from rfl, empty]
 
-    /-- A tier with modifiers of its own selects the slot at once, on every layout. -/
+    /-- A level with modifiers of its own selects the slot at once, on every layout. -/
     theorem direct_dispatch (keymap : Keymap) (index : Fin 8) (n : Fin 9)
         (hc : conflicts (bindings keymap) = []) :
-        (keymap.tiers.getD index.val none).all (fun m =>
+        (keymap.levels.getD index.val none).all (fun m =>
           step keymap .idle (digitInput n.succ "" m)
-            = (.idle, .select (.group (index.val + 1)) (n.val + 1))) = true := by
-      cases h : keymap.tiers.getD index.val none with
+            = (.idle, .select (index.val + 1) (n.val + 1))) = true := by
+      cases h : keymap.levels.getD index.val none with
       | none => rfl
       | some m =>
-        have hi : keymap.tiers[index.val]? = some (some m) := by
+        have hi : keymap.levels[index.val]? = some (some m) := by
           rw [List.getD_eq_getElem?_getD] at h
-          cases ht : keymap.tiers[index.val]? with
+          cases ht : keymap.levels[index.val]? with
           | none => simp [ht] at h
-          | some tier => simp [ht] at h; rw [h]
+          | some level => simp [ht] at h; rw [h]
         simp only [Option.all_some, decide_eq_true_eq]
         refine jump_dispatch keymap _ m n ?_ hc
-        have := tierBindings_mem keymap.tiers 1 index.val m hi
+        have := levelBindings_mem keymap.levels 1 index.val m hi
         rw [Nat.add_comm] at this
         simp [bindings, this]
 
-    /-- The same for the thread column. -/
-    theorem thread_dispatch (keymap : Keymap) (n : Fin 9) (hc : conflicts (bindings keymap) = []) :
-        keymap.leaf.all (fun m =>
-          step keymap .idle (digitInput n.succ "" m) = (.idle, .select .thread (n.val + 1))) = true := by
-      cases h : keymap.leaf with
-      | none => rfl
-      | some m =>
-        simp only [Option.all_some, decide_eq_true_eq]
-        exact jump_dispatch keymap _ m n (by simp [bindings, h, digitBinding]) hc
+    def commands (levels : Nat) : List Command :=
+      (List.range levels).map (fun index => .jump (index + 1)) ++ [.leader] ++ directions.map .move
 
-    def commands (tiers : Nat) : List Command :=
-      (List.range tiers).map (fun index => .jump (.group (index + 1)))
-        ++ [.jump .thread, .leader] ++ directions.map .move
-
-    theorem tierBindings_commands (tiers : List (Option Modifiers)) (start : Nat) :
-        ((tierBindings (start + 1) tiers).map fun b => b.command).Sublist
-          ((List.range' start tiers.length).map fun index => .jump (.group (index + 1))) := by
-      induction tiers generalizing start with
-      | nil => simp [tierBindings]
+    theorem levelBindings_commands (levels : List (Option Modifiers)) (start : Nat) :
+        ((levelBindings (start + 1) levels).map fun b => b.command).Sublist
+          ((List.range' start levels.length).map fun index => .jump (index + 1)) := by
+      induction levels generalizing start with
+      | nil => simp [levelBindings]
       | cons first rest ih =>
         cases first with
-        | none => simpa [tierBindings, List.range'_succ] using (ih (start + 1)).cons _
-        | some m => simpa [tierBindings, List.range'_succ] using ih (start + 1)
+        | none => simpa [levelBindings, List.range'_succ] using (ih (start + 1)).cons _
+        | some m => simpa [levelBindings, List.range'_succ] using ih (start + 1)
 
-    /-- Every command has at most one binding, and the table lists them from the first tier down. -/
+    /-- Every command has at most one binding, and the table lists them from level 1 up. -/
     theorem bindings_commands (keymap : Keymap) :
-        (((bindings keymap).map fun b => b.command).isSublist (commands keymap.tiers.length)) = true := by
+        (((bindings keymap).map fun b => b.command).isSublist (commands keymap.levels.length)) = true := by
       rw [List.isSublist_iff_sublist]
       have chord (command : Command) (c : Option Chord) :
           ((chordBinding command c).map fun b => b.command).Sublist [command] := by
         cases c <;> simp [chordBinding]
-      have leaf : ((digitBinding .thread keymap.leaf).map fun b => b.command).Sublist [.jump .thread] := by
-        cases keymap.leaf <;> simp [digitBinding]
-      have tiers := tierBindings_commands keymap.tiers 0
-      rw [← List.range_eq_range'] at tiers
+      have levels := levelBindings_commands keymap.levels 0
+      rw [← List.range_eq_range'] at levels
       have moves := (chord (.move .next) keymap.next).append
         ((chord (.move .previous) keymap.previous).append
           ((chord (.move .parent) keymap.parent).append (chord (.move .child) keymap.child)))
-      have all := ((tiers.append leaf).append (chord .leader keymap.leader)).append moves
+      have all := (levels.append (chord .leader keymap.leader)).append moves
       simpa [bindings, commands, directions, moveChord] using all
 
     /-! Presets. -/
@@ -698,33 +692,27 @@ leanfran::lean! {
     def ctrlShift : Modifiers := ⟨true, false, true, false⟩
     def altShift : Modifiers := ⟨false, true, true, false⟩
     def ctrlAltShift : Modifiers := ⟨true, true, true, false⟩
-    def ctrlSuper : Modifiers := ⟨true, false, false, true⟩
 
-    /-- Windows reports AltGr as Ctrl and Alt, so its preset leaves `C-M-` alone. macOS takes
-    screenshots with Shift and Command, and Linux desktops use Super. -/
+    /-- Level 1 and level 2 have the same modifiers everywhere. Every preset names eight levels. -/
     def preset (os : Os) : Keymap :=
-      let moves := if os = .windows then altShift else ctrlAlt
-      { tiers := match os with
-          | .linux => [some alt, some ctrlAlt, some altShift, some ctrlShift, some ctrlAltShift]
-          | .macos => [some alt, some ctrlAlt, some ctrlSuper, some altShift, some ctrlShift]
-          | .windows => [some alt, some altShift, some ctrlShift, none, none]
-        leaf := some ctrl
+      { levels := match os with
+          | .linux => [some ctrl, some alt, some ctrlAlt, some altShift, some ctrlAltShift, none, none, none]
+          | .macos => [some ctrl, some alt, some ctrlAlt, some ctrlShift, some altShift, none, none, none]
+          | .windows => [some ctrl, some alt, some ctrlAlt, some ctrlShift, none, none, none, none]
         leader := some ⟨ctrl, 'x'⟩
-        next := some ⟨moves, 'n'⟩
-        previous := some ⟨moves, 'p'⟩
-        parent := some ⟨moves, 'b'⟩
-        child := some ⟨moves, 'f'⟩ }
+        next := some ⟨ctrlAlt, 'n'⟩
+        previous := some ⟨ctrlAlt, 'p'⟩
+        parent := some ⟨ctrlAlt, 'b'⟩
+        child := some ⟨ctrlAlt, 'f'⟩ }
 
     /-- The dispatch theorems apply to every preset. -/
     theorem preset_usable (os : Os) :
-        conflicts (bindings (preset os)) = [] ∧ (preset os).leader.all isChord = true
+        (preset os).levels.length = lastLevel ∧ conflicts (bindings (preset os)) = []
+          ∧ (preset os).leader.all isChord = true
           ∧ ∀ direction ∈ directions, (moveChord (preset os) direction).all isChord = true := by
       cases os <;> decide
     "#
 }
-
-/// The number of group columns that the sidebar can show.
-pub const TIERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -775,10 +763,9 @@ impl Os {
 pub struct Keybindings {
     /// The preset that these bindings started from
     pub os: Os,
-    /// Modifiers of the group columns, from tier 1
-    pub tiers: Vec<String>,
-    /// Modifiers of the thread column
-    pub leaf: String,
+    /// Modifiers of the levels, from level 1. Those above the levels of the sidebar are kept, but do
+    /// nothing
+    pub levels: Vec<String>,
     pub prefix: String,
     pub next: String,
     pub previous: String,
@@ -800,8 +787,7 @@ impl Keybindings {
         let chord = |chord: &Option<Chord>| chord.clone().map_or(String::new(), format_chord);
         Self {
             os,
-            tiers: keymap.tiers.iter().map(format_modifiers).collect(),
-            leaf: format_modifiers(&keymap.leaf),
+            levels: keymap.levels.iter().map(format_modifiers).collect(),
             prefix: chord(&keymap.leader),
             next: chord(&keymap.next),
             previous: chord(&keymap.previous),
@@ -813,8 +799,8 @@ impl Keybindings {
     /// Reads the notation. The error lists every text that is not valid.
     pub fn keymap(&self) -> Result<Keymap, Vec<String>> {
         let mut problems = Vec::new();
-        if self.tiers.len() > TIERS {
-            problems.push(format!("There are at most {TIERS} group tiers."));
+        if self.levels.len() > usize::from(MAX_LEVELS) {
+            problems.push(format!("There are at most {MAX_LEVELS} levels."));
         }
         let mut modifiers = |name: String, text: &str| {
             let text = text.trim();
@@ -824,11 +810,10 @@ impl Keybindings {
             }
             parsed
         };
-        let tiers = self.tiers.iter().enumerate();
-        let tiers = tiers
-            .map(|(index, text)| modifiers(format!("Tier {}", index + 1), text))
+        let levels = self.levels.iter().zip(1..);
+        let levels = levels
+            .map(|(text, level)| modifiers(format!("Level {level}"), text))
             .collect();
-        let leaf = modifiers("Threads".to_string(), &self.leaf);
         let mut chord = |name: &str, text: &str| {
             let text = text.trim();
             let parsed = model::parse_chord(text);
@@ -841,8 +826,7 @@ impl Keybindings {
             parsed
         };
         let keymap = Keymap {
-            tiers,
-            leaf,
+            levels,
             leader: chord("Prefix", &self.prefix),
             next: chord("Next", &self.next),
             previous: chord("Previous", &self.previous),
@@ -872,10 +856,18 @@ impl Keybindings {
         }
     }
 
-    /// The same bindings in canonical notation, or why they cannot be used.
-    pub fn validated(&self) -> Result<Self, Vec<String>> {
+    /// The bindings of a sidebar with this many levels. A key of a level without a column stays with
+    /// T3 Code.
+    pub fn active(&self, levels: u8) -> Self {
+        let mut active = self.clone();
+        active.levels.truncate(levels.into());
+        active
+    }
+
+    /// The same bindings in canonical notation, or why a sidebar with this many levels cannot use them.
+    pub fn validated(&self, levels: u8) -> Result<Self, Vec<String>> {
         let keymap = self.keymap()?;
-        let conflicts = self.check().conflicts;
+        let conflicts = self.active(levels).check().conflicts;
         if conflicts.is_empty() {
             Ok(Self::from_keymap(self.os, &keymap))
         } else {
@@ -885,15 +877,15 @@ impl Keybindings {
 
     /// What the interceptor of the pages compares key events with.
     pub fn shortcuts(&self) -> Shortcuts {
-        let given = |texts: &[&String]| {
+        let given = |texts: &[String]| {
             let texts = texts.iter().filter(|text| !text.is_empty());
-            texts.map(|text| text.to_string()).collect()
+            texts.cloned().collect()
         };
-        let digits: Vec<&String> = self.tiers.iter().chain([&self.leaf]).collect();
+        let moves = [&self.next, &self.previous, &self.parent, &self.child];
         Shortcuts {
-            digits: given(&digits),
+            digits: given(&self.levels),
             prefix: (!self.prefix.is_empty()).then(|| self.prefix.clone()),
-            moves: given(&[&self.next, &self.previous, &self.parent, &self.child]),
+            moves: given(&moves.map(String::clone)),
         }
     }
 }
@@ -955,16 +947,9 @@ impl From<model::Conflict> for KeyConflict {
     }
 }
 
-fn target_name(target: &Target) -> String {
-    match target {
-        Target::Group { tier } => format!("tier {tier}"),
-        Target::Thread => "threads".to_string(),
-    }
-}
-
 fn command_name(command: &Command) -> String {
     match command {
-        Command::Jump { target } => target_name(target),
+        Command::Jump { level } => format!("level {level}"),
         Command::Leader => "the prefix".to_string(),
         Command::Move { direction } => match direction {
             Direction::Next => "next",
@@ -1007,30 +992,30 @@ impl KeyInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 pub enum Awaiting {
     Idle,
-    Tier,
+    Level,
     Slot,
 }
 
-/// How far a prefix sequence is. `tier` counts from 1, and 0 stands for the thread column.
+/// How far a prefix sequence is. `level` is 0 until the sequence names one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SimpleObject, InputObject)]
 #[graphql(input_name = "KeyStageInput")]
 pub struct KeyStage {
     pub awaiting: Awaiting,
-    pub tier: u32,
+    pub level: u32,
 }
 
 impl KeyStage {
     pub const IDLE: Self = Self {
         awaiting: Awaiting::Idle,
-        tier: 0,
+        level: 0,
     };
 
     fn model(self) -> Stage {
         match self.awaiting {
             Awaiting::Idle => Stage::Idle,
-            Awaiting::Tier => Stage::AwaitingTier,
+            Awaiting::Level => Stage::AwaitingLevel,
             Awaiting::Slot => Stage::AwaitingSlot {
-                target: model::tier_target(u64::from(self.tier).into()),
+                level: u64::from(self.level).into(),
             },
         }
     }
@@ -1040,16 +1025,13 @@ impl From<Stage> for KeyStage {
     fn from(stage: Stage) -> Self {
         match stage {
             Stage::Idle => Self::IDLE,
-            Stage::AwaitingTier => Self {
-                awaiting: Awaiting::Tier,
-                tier: 0,
+            Stage::AwaitingLevel => Self {
+                awaiting: Awaiting::Level,
+                level: 0,
             },
-            Stage::AwaitingSlot { target } => Self {
+            Stage::AwaitingSlot { level } => Self {
                 awaiting: Awaiting::Slot,
-                tier: match target {
-                    Target::Group { tier } => number(tier),
-                    Target::Thread => 0,
-                },
+                level: number(level),
             },
         }
     }
@@ -1073,13 +1055,11 @@ pub fn press(keymap: Keymap, stage: KeyStage, input: &KeyInput) -> (Action, KeyR
     let words = match &action {
         Action::Ignore => "Left to T3 Code".to_string(),
         Action::Wait => match &next {
-            Stage::AwaitingSlot { target } => {
-                format!("Waiting for a slot of {}", target_name(target))
-            }
-            _ => "Waiting for a tier, or 0 for threads".to_string(),
+            Stage::AwaitingSlot { level } => format!("Waiting for a slot of level {level}"),
+            _ => format!("Waiting for a level from 1 to {MAX_LEVELS}"),
         },
         Action::Cancel => "Prefix canceled".to_string(),
-        Action::Select { target, slot } => format!("Select slot {slot} of {}", target_name(target)),
+        Action::Select { level, slot } => format!("Select slot {slot} of level {level}"),
         Action::Move { direction } => format!(
             "Move to the {}",
             match direction {
@@ -1145,26 +1125,25 @@ mod tests {
     fn presets_are_valid_and_read_back() {
         for os in Os::ALL {
             let preset = Keybindings::preset(os);
-            assert_eq!(preset.validated().unwrap(), preset);
-            assert_eq!(preset.tiers[0], "M-");
-            assert_eq!(preset.leaf, "C-");
+            assert_eq!(preset.validated(MAX_LEVELS).unwrap(), preset);
+            assert_eq!(preset.levels.len(), usize::from(MAX_LEVELS));
+            assert_eq!(preset.levels[..3], ["C-", "M-", "C-M-"]);
             assert_eq!(preset.prefix, "C-x");
+            assert_eq!(preset.active(2).shortcuts().digits, ["C-", "M-"]);
         }
-        let windows = Keybindings::preset(Os::Windows);
-        assert!(!windows.shortcuts().digits.contains(&"C-M-".to_string()));
     }
 
     #[test]
     fn the_physical_digit_wins_and_the_character_is_the_fallback() {
         let linux = Keybindings::preset(Os::Linux);
         for (event, expected) in [
-            (key("Digit1", "¡", "M-"), "M-1: Select slot 1 of tier 1"),
-            (key("Digit2", "é", "C-"), "C-2: Select slot 2 of threads"),
-            (key("", "3", "C-M-"), "C-M-3: Select slot 3 of tier 2"),
-            (key("", "$", "M-S-"), "M-S-4: Select slot 4 of tier 3"),
+            (key("Digit1", "¡", "M-"), "M-1: Select slot 1 of level 2"),
+            (key("Digit2", "é", "C-"), "C-2: Select slot 2 of level 1"),
+            (key("", "3", "C-M-"), "C-M-3: Select slot 3 of level 3"),
+            (key("", "$", "M-S-"), "M-S-4: Select slot 4 of level 4"),
             (
                 key("Unidentified", "9", "C-"),
-                "C-9: Select slot 9 of threads",
+                "C-9: Select slot 9 of level 1",
             ),
             (key("Digit0", "0", "C-"), "C-0: Left to T3 Code"),
             (key("KeyC", "c", "C-"), "C-c: Left to T3 Code"),
@@ -1179,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_prefix_sequence_reaches_tiers_without_modifiers() {
+    fn a_prefix_sequence_reaches_levels_without_modifiers() {
         let windows = Keybindings::preset(Os::Windows);
         let prefix = key("KeyX", "x", "C-");
         assert_eq!(
@@ -1193,19 +1172,26 @@ mod tests {
                 ]
             ),
             [
-                "C-x: Waiting for a tier, or 0 for threads",
+                "C-x: Waiting for a level from 1 to 8",
                 "<Control>: Left to T3 Code",
-                "5: Waiting for a slot of tier 5",
-                "3: Select slot 3 of tier 5",
+                "5: Waiting for a slot of level 5",
+                "3: Select slot 3 of level 5",
             ]
         );
         assert_eq!(
             actions(
                 &windows,
-                &[prefix.clone(), key("Digit0", "0", ""), key("KeyQ", "q", "")]
+                &[prefix.clone(), key("Digit1", "1", ""), key("KeyQ", "q", "")]
             )[1..],
-            ["0: Waiting for a slot of threads", "q: Prefix canceled"]
+            ["1: Waiting for a slot of level 1", "q: Prefix canceled"]
         );
+        for digit in ["0", "9"] {
+            let input = key("", digit, "");
+            assert_eq!(
+                actions(&windows, &[prefix.clone(), input])[1],
+                format!("{digit}: Prefix canceled")
+            );
+        }
         assert_eq!(
             actions(&windows, &[prefix, key("Escape", "Escape", "")])[1],
             "<Escape>: Prefix canceled"
@@ -1215,19 +1201,20 @@ mod tests {
     #[test]
     fn wrong_notation_and_conflicts_are_reported() {
         let mut bindings = Keybindings::preset(Os::Linux);
-        bindings.tiers[1] = "M-C-".into();
-        assert_eq!(bindings.validated().unwrap().tiers[1], "C-M-");
-        bindings.tiers[1] = "M-".into();
+        bindings.levels[2] = "S-C-".into();
+        assert_eq!(bindings.validated(8).unwrap().levels[2], "C-S-");
+        bindings.levels[2] = "M-".into();
+        assert!(bindings.validated(2).is_ok(), "level 3 has no column");
         bindings.next = "C-x".into();
         assert_eq!(
-            bindings.validated().unwrap_err(),
+            bindings.validated(3).unwrap_err(),
             [
-                "M-1..9 is bound to tier 1 and tier 2.",
+                "M-1..9 is bound to level 2 and level 3.",
                 "C-x is bound to the prefix and next."
             ]
         );
-        bindings.leaf = "X-".into();
+        bindings.levels[7] = "X-".into();
         bindings.prefix = "x".into();
-        assert_eq!(bindings.validated().unwrap_err().len(), 2);
+        assert_eq!(bindings.validated(2).unwrap_err().len(), 2);
     }
 }

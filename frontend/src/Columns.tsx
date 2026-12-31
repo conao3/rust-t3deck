@@ -1,17 +1,32 @@
 import {
   ChevronsLeft,
   ChevronsRight,
-  Folder,
-  FolderPen,
-  MessageSquare,
+  Folder as FolderIcon,
+  FolderOpen,
+  FolderPlus,
   MoreHorizontal,
   Pin,
 } from "lucide-react"
-import type { ReactNode } from "react"
+import {
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  type DragEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react"
 import { Button, Menu, MenuItem, MenuTrigger, Popover } from "react-aria-components"
-import type { DeckState, GroupColumn, Indicator, Thread } from "./api.ts"
+import {
+  api,
+  type Column,
+  type DeckState,
+  type FolderItem,
+  type Indicator,
+  type Thread,
+} from "./api.ts"
 import { hostAliases } from "./deck.ts"
-import { hint, placed, showSlots } from "./groups.ts"
+import { canDrop, hint, placed, showSlots, type Dragged } from "./folders.ts"
 import { IconButton } from "./ui.tsx"
 
 const INDICATORS: Record<Indicator, { label: string; className: string }> = {
@@ -25,51 +40,329 @@ const INDICATORS: Record<Indicator, { label: string; className: string }> = {
 const ROW =
   "flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 text-left outline-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-tier"
 
-function ColumnHeader(props: {
+const DROP = "bg-tier/15 ring-1 ring-tier ring-inset"
+
+/** Names the dragged item for the browser. WebKitGTK starts no drag without data. */
+const DRAG_TYPE = "application/x-t3deck-item"
+
+type OpenThread = Pick<Thread, "id" | "environmentId">
+
+/** A place where the dragged item can go. */
+type Place = { kind: "folder"; id: string } | { kind: "column"; level: number }
+
+type DragHandlers = Pick<
+  React.HTMLAttributes<HTMLElement>,
+  "onDragStart" | "onDragEnd" | "onDragOver" | "onDrop"
+>
+
+/** The leading box of a row. The slot number takes the place of the icon without moving the row. */
+function Lead(props: { slot: number; isShown: boolean; tone: string; children: ReactNode }) {
+  return (
+    <span className="flex size-4 shrink-0 items-center justify-center">
+      {props.isShown && props.slot <= 9 ? (
+        <span data-slot-number className={`font-mono text-[11px] font-semibold ${props.tone}`}>
+          {props.slot}
+        </span>
+      ) : (
+        props.children
+      )}
+    </span>
+  )
+}
+
+/** Enter confirms a name. Escape and leaving the field cancel. */
+function NameInput(props: {
+  label: string
+  initial: string
+  onSubmit: (name: string) => void
+  onCancel: () => void
+}) {
+  const [name, setName] = useState(props.initial)
+  const input = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    input.current?.focus()
+    input.current?.select()
+  }, [])
+  return (
+    <input
+      ref={input}
+      aria-label={props.label}
+      placeholder={props.label}
+      value={name}
+      spellCheck={false}
+      onChange={(event) => setName(event.target.value)}
+      onBlur={props.onCancel}
+      onKeyDown={(event) => {
+        // Enter and Escape also belong to input methods. WebKit reports their last key as 229.
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return
+        if (event.key === "Escape") props.onCancel()
+        if (event.key !== "Enter") return
+        const title = name.trim()
+        if (title && title !== props.initial) props.onSubmit(title)
+        else props.onCancel()
+      }}
+      className="min-w-0 flex-1 rounded border border-tier bg-ground px-1 outline-none"
+    />
+  )
+}
+
+type Entry = { id: string; label: string; isDanger?: boolean }
+
+/** The menu at the end of a row. */
+function RowMenu(props: {
+  label: string
   title: string
-  hint: string | null
-  isActive: boolean
-  children?: ReactNode
+  entries: Entry[]
+  disabled?: string[]
+  selected?: string | null
+  isOpen: boolean
+  onOpenChange: (isOpen: boolean) => void
+  onAction: (id: string) => void
 }) {
   return (
+    <MenuTrigger isOpen={props.isOpen} onOpenChange={props.onOpenChange}>
+      <Button
+        aria-label={props.label}
+        className="mr-1 flex size-5 shrink-0 items-center justify-center rounded text-muted opacity-0 outline-none group-hover:opacity-100 data-[focus-visible]:opacity-100 data-[focus-visible]:outline-2 data-[focus-visible]:outline-tier data-[hovered]:bg-ground data-[hovered]:text-text aria-expanded:opacity-100"
+      >
+        <MoreHorizontal aria-hidden className="size-3.5" />
+      </Button>
+      <Popover
+        placement="right top"
+        className="max-w-80 overflow-y-auto rounded border border-line bg-panel p-1 shadow-xl"
+      >
+        <p className="truncate px-2 py-1 text-xs text-muted">{props.title}</p>
+        <Menu
+          aria-label={props.title}
+          items={props.entries}
+          disabledKeys={props.disabled ?? []}
+          selectionMode={props.selected === undefined ? "none" : "single"}
+          selectedKeys={props.selected ? [props.selected] : []}
+          onAction={(key) => props.onAction(String(key))}
+          className="outline-none"
+        >
+          {(entry) => (
+            <MenuItem
+              id={entry.id}
+              textValue={entry.label}
+              className={`cursor-default truncate rounded px-2 py-1 outline-none data-[disabled]:opacity-40 data-[focused]:bg-line data-[selected]:text-tier ${
+                entry.isDanger ? "text-alert" : ""
+              }`}
+            >
+              {entry.label}
+            </MenuItem>
+          )}
+        </Menu>
+      </Popover>
+    </MenuTrigger>
+  )
+}
+
+/** Opens the menu of a row with the right button too. */
+function useRowMenu() {
+  const [isOpen, setIsOpen] = useState(false)
+  const onContextMenu = (event: MouseEvent) => {
+    event.preventDefault()
+    setIsOpen(true)
+  }
+  return { menu: { isOpen, onOpenChange: setIsOpen }, onContextMenu }
+}
+
+function FolderRow(props: {
+  folder: FolderItem
+  slot: number
+  showSlot: boolean
+  isSelected: boolean
+  isRail: boolean
+  isRenaming: boolean
+  isTarget: boolean
+  isNested: boolean
+  isLast: boolean
+  /** Why the folder does not open, in the column on the right */
+  note: string | null
+  drag: DragHandlers
+  onSelect: () => void
+  onRename: (isRenaming: boolean) => void
+  apply: (change: Promise<DeckState>) => void
+}) {
+  const { folder, apply } = props
+  const { menu, onContextMenu } = useRowMenu()
+  const Icon = props.isSelected ? FolderOpen : FolderIcon
+  const lead = (
+    <Lead slot={props.slot} isShown={props.showSlot} tone="text-tier">
+      {props.isRail ? (
+        <span
+          className={`font-mono text-[11px] ${props.isSelected ? "font-bold text-tier" : "text-muted"}`}
+        >
+          {folder.title.slice(0, 1)}
+        </span>
+      ) : (
+        <Icon aria-hidden className="size-3.5 text-muted" />
+      )}
+    </Lead>
+  )
+  const actions: Record<string, () => void> = {
+    rename: () => props.onRename(true),
+    up: () => apply(api.reorderFolder(folder.id, -1)),
+    down: () => apply(api.reorderFolder(folder.id, 1)),
+    root: () => apply(api.moveFolder(folder.id, null)),
+    delete: () => apply(api.deleteFolder(folder.id)),
+  }
+  return (
     <div
-      className={`flex h-7 shrink-0 items-center gap-1.5 border-b px-2 text-xs ${
-        props.isActive ? "border-tier text-text" : "border-line text-muted"
+      {...props.drag}
+      data-folder={folder.id}
+      draggable={!props.isRenaming}
+      onContextMenu={props.isRail || props.isRenaming ? undefined : onContextMenu}
+      className={`group flex items-center hover:bg-line/60 ${props.isSelected ? "bg-line" : ""} ${
+        props.isTarget ? DROP : ""
       }`}
     >
-      <span className="min-w-0 flex-1 truncate font-medium" title={props.title}>
-        {props.title}
-      </span>
-      {props.hint && (
-        <kbd className="shrink-0 rounded border border-line px-1 font-mono text-[10px] text-muted">
-          {props.hint}
-        </kbd>
+      {props.isRenaming ? (
+        <span className={`${ROW} pr-2`}>
+          {lead}
+          <NameInput
+            label={`New name of ${folder.title}`}
+            initial={folder.title}
+            onSubmit={(title) => {
+              props.onRename(false)
+              apply(api.renameFolder(folder.id, title))
+            }}
+            onCancel={() => props.onRename(false)}
+          />
+        </span>
+      ) : (
+        <>
+          <button
+            type="button"
+            aria-current={props.isSelected}
+            aria-label={props.isRail ? folder.title : undefined}
+            title={[`${folder.title} (${folder.itemCount})`, props.note].filter(Boolean).join("\n")}
+            onClick={props.onSelect}
+            onDoubleClick={props.isRail ? undefined : () => props.onRename(true)}
+            className={ROW}
+          >
+            {lead}
+            {!props.isRail && (
+              <>
+                <span className="min-w-0 flex-1 truncate">{folder.title}</span>
+                <span className="text-[11px] text-muted tabular-nums">{folder.itemCount}</span>
+              </>
+            )}
+          </button>
+          {!props.isRail && (
+            <RowMenu
+              {...menu}
+              label={`Actions for ${folder.title}`}
+              title={folder.title}
+              entries={[
+                { id: "rename", label: "Rename" },
+                { id: "up", label: "Move up" },
+                { id: "down", label: "Move down" },
+                ...(props.isNested ? [{ id: "root", label: "Move to Root" }] : []),
+                { id: "delete", label: "Delete", isDanger: true },
+              ]}
+              disabled={[...(props.slot === 1 ? ["up"] : []), ...(props.isLast ? ["down"] : [])]}
+              onAction={(id) => actions[id]?.()}
+            />
+          )}
+        </>
       )}
-      {props.children}
     </div>
   )
 }
 
-function GroupIcon({ isManual }: { isManual: boolean }) {
-  const Icon = isManual ? FolderPen : Folder
-  return <Icon aria-hidden className="size-3.5 shrink-0 text-muted" />
+const ROOT = "root"
+
+function ThreadRow(props: {
+  thread: Thread
+  slot: number
+  showSlot: boolean
+  /** The short name of the host, when there are several */
+  alias: string | null
+  isOpen: boolean
+  isRail: boolean
+  /** Every folder with its path */
+  targets: Entry[]
+  drag: DragHandlers
+  onOpen: () => void
+  onMove: (folderId: string | null) => void
+}) {
+  const { thread, isRail } = props
+  const { menu, onContextMenu } = useRowMenu()
+  const entries = [
+    ...(thread.folderId ? [{ id: ROOT, label: "Move to Root" }] : []),
+    ...props.targets,
+  ]
+  return (
+    <div
+      {...props.drag}
+      data-thread={thread.id}
+      draggable
+      onContextMenu={isRail ? undefined : onContextMenu}
+      className={`group flex items-center hover:bg-line/60 ${props.isOpen ? "bg-line" : ""} ${
+        thread.settled ? "opacity-60" : ""
+      }`}
+    >
+      <button
+        type="button"
+        title={thread.title}
+        aria-label={isRail ? thread.title : undefined}
+        aria-current={props.isOpen}
+        onClick={props.onOpen}
+        className={ROW}
+      >
+        <Lead slot={props.slot} isShown={props.showSlot} tone="text-leaf">
+          <span
+            role="img"
+            aria-label={INDICATORS[thread.indicator].label}
+            className={`size-2 rounded-full ${INDICATORS[thread.indicator].className}`}
+          />
+        </Lead>
+        {!isRail && (
+          <>
+            <span className="min-w-0 flex-1 truncate">{thread.title}</span>
+            {props.alias !== null && (
+              <span
+                title={thread.host}
+                className="max-w-16 shrink-0 truncate rounded bg-line px-1 text-[10px] text-muted"
+              >
+                {props.alias}
+              </span>
+            )}
+            {thread.pinned && <Pin aria-label="Pinned" className="size-3 shrink-0 text-muted" />}
+          </>
+        )}
+      </button>
+      {!isRail && (
+        <RowMenu
+          {...menu}
+          label={`Move ${thread.title}`}
+          title={entries.length > 0 ? "Move to" : "Create a folder with the button above first."}
+          entries={entries}
+          selected={thread.folderId}
+          onAction={(id) => props.onMove(id === ROOT ? null : id)}
+        />
+      )}
+    </div>
+  )
 }
 
-function Groups(props: {
-  column: GroupColumn
+function ColumnHeader(props: {
+  column: Column
   hint: string | null
-  showSlots: boolean
   isActive: boolean
   isRail: boolean
-  manual: ReadonlySet<string>
-  onSelect: (id: string) => void
+  onCreate: () => void
   onToggle: () => void
 }) {
   const { column, isRail } = props
-  const title = column.title ?? "Groups"
-  const toggle = (
+  const name = `Level ${column.level}: ${column.isOpen ? column.title : "no folder selected"}`
+  const border = props.isActive ? "border-tier text-text" : "border-line text-muted"
+  // The column on the right is always wide, because the threads that it shows need their titles.
+  const toggle = column.level > 1 && (
     <IconButton
-      label={isRail ? `Expand ${title}` : `Shrink ${title}`}
+      label={isRail ? `Expand level ${column.level}` : `Shrink level ${column.level}`}
       aria-expanded={!isRail}
       onPress={props.onToggle}
     >
@@ -80,256 +373,226 @@ function Groups(props: {
       )}
     </IconButton>
   )
+  if (isRail) {
+    return (
+      <div
+        title={props.hint ? `${name} (${props.hint})` : name}
+        className={`flex h-7 shrink-0 items-center justify-center border-b ${border}`}
+      >
+        {toggle}
+      </div>
+    )
+  }
   return (
-    <nav
-      aria-label={`Tier ${column.tier}: ${title}`}
-      className={`flex shrink-0 flex-col border-r border-line ${isRail ? "w-8" : "w-44"}`}
-    >
-      {isRail ? (
-        <div
-          title={props.hint ? `${title} (${props.hint})` : title}
-          className={`flex h-7 shrink-0 items-center justify-center border-b ${
-            props.isActive ? "border-tier" : "border-line"
-          }`}
-        >
-          {toggle}
-        </div>
-      ) : (
-        <ColumnHeader title={title} hint={props.hint} isActive={props.isActive}>
-          {toggle}
-        </ColumnHeader>
+    <div className={`flex h-7 shrink-0 items-center gap-1.5 border-b px-2 text-xs ${border}`}>
+      <span className="min-w-0 flex-1 truncate font-medium" title={name}>
+        {column.title}
+      </span>
+      {props.hint && (
+        <kbd className="shrink-0 rounded border border-line px-1 font-mono text-[10px] text-muted">
+          {props.hint}
+        </kbd>
       )}
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {column.groups.map((group, index) => {
-          const slot = index + 1
-          const isSelected = slot === column.selected
-          return (
-            <button
-              key={group.id}
-              type="button"
-              aria-current={isSelected}
-              aria-label={isRail ? group.title : undefined}
-              title={isRail ? `${group.title} (${group.count})` : group.title}
-              onClick={() => props.onSelect(group.id)}
-              className={`${ROW} w-full pr-2 hover:bg-line/60 ${isSelected ? "bg-line" : ""}`}
-            >
-              {isRail ? (
-                <span
-                  className={`w-4 shrink-0 truncate text-center font-mono text-[11px] ${
-                    props.showSlots && slot <= 9
-                      ? "font-semibold text-tier"
-                      : isSelected
-                        ? "font-bold text-tier"
-                        : "text-muted"
-                  }`}
-                >
-                  {props.showSlots && slot <= 9 ? slot : group.title.slice(0, 1)}
-                </span>
-              ) : (
-                <>
-                  <span className="flex size-4 shrink-0 items-center justify-center">
-                    {props.showSlots && slot <= 9 ? (
-                      <span className="font-mono text-[11px] font-semibold text-tier">{slot}</span>
-                    ) : (
-                      <GroupIcon isManual={props.manual.has(group.id)} />
-                    )}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate">{group.title}</span>
-                  <span className="text-[11px] text-muted tabular-nums">{group.count}</span>
-                </>
-              )}
-            </button>
-          )
-        })}
-      </div>
-    </nav>
-  )
-}
-
-type Target = { id: string; label: string }
-
-type OpenThread = Pick<Thread, "id" | "environmentId">
-
-const NOWHERE = "remove"
-
-function ThreadMenu(props: {
-  thread: Thread
-  targets: Target[]
-  onMove: (groupId: string | null) => void
-}) {
-  const { thread } = props
-  const items = [
-    ...props.targets,
-    ...(thread.groupId ? [{ id: NOWHERE, label: "Remove from its group" }] : []),
-  ]
-  return (
-    <MenuTrigger>
-      <Button
-        aria-label={`Move ${thread.title}`}
-        className="mr-1 flex size-5 shrink-0 items-center justify-center rounded text-muted opacity-0 outline-none group-hover:opacity-100 data-[focus-visible]:opacity-100 data-[focus-visible]:outline-2 data-[focus-visible]:outline-tier data-[hovered]:bg-ground data-[hovered]:text-text aria-expanded:opacity-100"
-      >
-        <MoreHorizontal aria-hidden className="size-3.5" />
-      </Button>
-      <Popover
-        placement="right top"
-        className="max-w-80 overflow-y-auto rounded border border-line bg-panel p-1 shadow-xl"
-      >
-        <p className="px-2 py-1 text-xs text-muted">
-          {props.targets.length > 0
-            ? "Move to a manual group"
-            : "Add a manual group in the tree editor first."}
-        </p>
-        <Menu
-          aria-label="Manual groups"
-          items={items}
-          selectionMode="single"
-          selectedKeys={thread.groupId ? [thread.groupId] : []}
-          onAction={(key) => props.onMove(key === NOWHERE ? null : String(key))}
-          className="outline-none"
-        >
-          {(item) => (
-            <MenuItem
-              id={item.id}
-              textValue={item.label}
-              className={`cursor-default truncate rounded px-2 py-1 outline-none data-[focused]:bg-line data-[selected]:text-tier ${
-                item.id === NOWHERE ? "text-alert" : ""
-              }`}
-            >
-              {item.label}
-            </MenuItem>
-          )}
-        </Menu>
-      </Popover>
-    </MenuTrigger>
-  )
-}
-
-function Threads(props: {
-  threads: Thread[]
-  /** Names of the hosts by environment id, when there are several */
-  aliases: ReadonlyMap<string, string> | null
-  title: string
-  hint: string | null
-  showSlots: boolean
-  isActive: boolean
-  openThread: OpenThread | null
-  targets: Target[]
-  onOpen: (thread: Thread) => void
-  onMove: (threadId: string, groupId: string | null) => void
-}) {
-  return (
-    <nav aria-label="Threads" className="flex w-64 shrink-0 flex-col border-r border-line">
-      <ColumnHeader title={props.title} hint={props.hint} isActive={props.isActive}>
-        <MessageSquare aria-hidden className="size-3.5 shrink-0" />
-      </ColumnHeader>
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {props.threads.map((thread, index) => {
-          const slot = index + 1
-          const isOpen =
-            thread.id === props.openThread?.id &&
-            thread.environmentId === props.openThread.environmentId
-          return (
-            <div
-              key={thread.id}
-              className={`group flex items-center hover:bg-line/60 ${isOpen ? "bg-line" : ""} ${
-                thread.settled ? "opacity-60" : ""
-              }`}
-            >
-              <button
-                type="button"
-                title={thread.title}
-                aria-current={isOpen}
-                onClick={() => props.onOpen(thread)}
-                className={ROW}
-              >
-                <span className="flex size-4 shrink-0 items-center justify-center">
-                  {props.showSlots && slot <= 9 ? (
-                    <span className="font-mono text-[11px] font-semibold text-leaf">{slot}</span>
-                  ) : (
-                    <span
-                      role="img"
-                      aria-label={INDICATORS[thread.indicator].label}
-                      className={`size-2 shrink-0 rounded-full ${INDICATORS[thread.indicator].className}`}
-                    />
-                  )}
-                </span>
-                <span className="min-w-0 flex-1 truncate">{thread.title}</span>
-                {props.aliases && (
-                  <span
-                    title={thread.host}
-                    className="max-w-16 shrink-0 truncate rounded bg-line px-1 text-[10px] text-muted"
-                  >
-                    {props.aliases.get(thread.environmentId) ?? thread.host}
-                  </span>
-                )}
-                {thread.pinned && (
-                  <Pin aria-label="Pinned" className="size-3 shrink-0 text-muted" />
-                )}
-              </button>
-              <ThreadMenu
-                thread={thread}
-                targets={props.targets}
-                onMove={(groupId) => props.onMove(thread.id, groupId)}
-              />
-            </div>
-          )
-        })}
-        {props.threads.length === 0 && (
-          <p className="p-3 text-muted">No open threads in this group.</p>
+      <span className="flex shrink-0 items-center">
+        {column.isOpen && column.level > 1 && (
+          <IconButton label={`New folder in ${column.title}`} onPress={props.onCreate}>
+            <FolderPlus aria-hidden className="size-3.5" />
+          </IconButton>
         )}
-      </div>
-    </nav>
+        {toggle}
+      </span>
+    </div>
   )
 }
 
-/** The sidebar: one column per tier and the threads of the selected group. */
+function emptyText(column: Column): string | null {
+  if (!column.isOpen) return "Select a folder"
+  if (column.folders.length + column.threads.length > 0) return null
+  return column.directoryId === null ? "No open threads" : "Empty folder. Drag threads here."
+}
+
+/** The sidebar: one column for every level, with Root on the left and level 1 on the right. */
 export function Columns(props: {
   state: DeckState
   openThread: OpenThread | null
   heldModifiers: string
-  pendingTier: number | null
-  onSelect: (tier: number, id: string) => void
-  onOpen: (thread: Thread) => void
-  onMove: (threadId: string, groupId: string | null) => void
-  onToggleTier: (tier: number) => void
+  pendingLevel: number | null
+  /** Shows the state that a change leads to, or its error. */
+  apply: (change: Promise<DeckState>) => void
+  onOpen: (level: number, thread: Thread) => void
+  onToggleLevel: (level: number) => void
+  onDragging: (isDragging: boolean) => void
 }) {
-  const { state } = props
-  const { keybindings, preferences, groups } = state.config
-  const manual = placed(groups).filter(({ group }) => group.kind === "MANUAL")
-  const last = state.columns.at(-1)
-  const selected = state.columns
-    .map((column) => (column.selected ? column.groups[column.selected - 1]?.title : undefined))
-    .findLast((title) => title !== undefined)
+  const { state, apply, onDragging } = props
+  const { keybindings, preferences, folders } = state.config
+  const [creating, setCreating] = useState<Pick<Column, "level" | "directoryId"> | null>(null)
+  const [renaming, setRenaming] = useState<string | null>(null)
+  // Browsers hide the data of a drag until the drop, so that the place is checked with this.
+  const dragged = useRef<Dragged | null>(null)
+  const [place, setPlace] = useState<Place | null>(null)
+
+  const endDrag = useEffectEvent(() => {
+    if (!dragged.current) return
+    dragged.current = null
+    setPlace(null)
+    onDragging(false)
+  })
+  useEffect(() => {
+    // The rows and columns stop the events that they take, so these are outside of every place.
+    const leave = () => setPlace(null)
+    const end = () => endDrag()
+    document.addEventListener("dragover", leave)
+    document.addEventListener("dragend", end)
+    // A row can go while it is dragged, and then no `dragend` follows, but the next press does. A move
+    // of the pointer does not end a drag, because WebKitGTK reports one after `dragstart`.
+    document.addEventListener("pointerdown", end)
+    return () => {
+      document.removeEventListener("dragover", leave)
+      document.removeEventListener("dragend", end)
+      document.removeEventListener("pointerdown", end)
+    }
+  }, [])
+
+  const dragSource = (item: Dragged): DragHandlers => ({
+    onDragStart: (event) => {
+      const text = JSON.stringify({ kind: item.kind, id: item.id })
+      event.dataTransfer.setData(DRAG_TYPE, text)
+      event.dataTransfer.setData("text/plain", text)
+      event.dataTransfer.effectAllowed = "move"
+      dragged.current = item
+      onDragging(true)
+    },
+  })
+  const dropPlace = (next: Place, directoryId: string | null): DragHandlers => ({
+    onDragOver: (event: DragEvent) => {
+      if (!dragged.current) return
+      event.stopPropagation()
+      const isAllowed = canDrop(folders, dragged.current, directoryId)
+      if (isAllowed) {
+        event.preventDefault()
+        event.dataTransfer.dropEffect = "move"
+      }
+      setPlace(isAllowed ? next : null)
+    },
+    onDrop: (event: DragEvent) => {
+      const item = dragged.current
+      if (!item) return
+      event.preventDefault()
+      event.stopPropagation()
+      endDrag()
+      if (!canDrop(folders, item, directoryId)) return
+      apply(
+        item.kind === "thread"
+          ? api.moveThread(item.id, directoryId)
+          : api.moveFolder(item.id, directoryId),
+      )
+    },
+  })
+
+  const targets = placed(folders).map(({ folder, titles }) => ({
+    id: folder.id,
+    label: titles.join(" / "),
+  }))
+  const aliases = state.hosts.length > 1 ? hostAliases(state.hosts) : null
   return (
     <div className="flex max-w-[75%] shrink-0 overflow-x-auto">
       {state.columns.map((column) => {
-        const shrinks = preferences.compactRails && column !== last
+        const { level, directoryId } = column
+        const isRail =
+          level > 1 &&
+          (preferences.compactRails && level > 2) !== preferences.toggledLevels.includes(level)
+        const isShowingSlots = showSlots(
+          keybindings,
+          level,
+          props.heldModifiers,
+          props.pendingLevel,
+        )
+        const isCreating =
+          !isRail && creating?.level === level && creating.directoryId === directoryId
+        const isTarget = place?.kind === "column" && place.level === level
+        const empty = isCreating || isRail ? null : emptyText(column)
+        const width = isRail ? "w-8" : level === 1 ? "w-64" : "w-60"
         return (
-          <Groups
-            key={column.tier}
-            column={column}
-            hint={hint(keybindings, column.tier)}
-            showSlots={showSlots(keybindings, column.tier, props.heldModifiers, props.pendingTier)}
-            isActive={state.focus === column.tier}
-            isRail={shrinks !== preferences.toggledTiers.includes(column.tier)}
-            manual={new Set(manual.map(({ group }) => group.id))}
-            onSelect={(id) => props.onSelect(column.tier, id)}
-            onToggle={() => props.onToggleTier(column.tier)}
-          />
+          <nav
+            key={level}
+            aria-label={`Level ${level}: ${column.title}`}
+            data-level={level}
+            {...(column.isOpen ? dropPlace({ kind: "column", level }, directoryId) : {})}
+            className={`flex shrink-0 flex-col border-r border-line ${width} ${isTarget ? DROP : ""}`}
+          >
+            <ColumnHeader
+              column={column}
+              hint={hint(keybindings, level)}
+              isActive={state.focus === level}
+              isRail={isRail}
+              onCreate={() => setCreating({ level, directoryId })}
+              onToggle={() => props.onToggleLevel(level)}
+            />
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {column.folders.map((folder, index) => (
+                <FolderRow
+                  key={folder.id}
+                  folder={folder}
+                  slot={index + 1}
+                  showSlot={isShowingSlots}
+                  isSelected={folder.id === column.selectedFolderId}
+                  isRail={isRail}
+                  isRenaming={!isRail && renaming === folder.id}
+                  isTarget={place?.kind === "folder" && place.id === folder.id}
+                  isNested={directoryId !== null}
+                  isLast={index === column.folders.length - 1}
+                  note={level === 1 ? "Add a level in the settings to open this folder" : null}
+                  drag={{
+                    ...dragSource({ kind: "folder", id: folder.id }),
+                    ...dropPlace({ kind: "folder", id: folder.id }, folder.id),
+                  }}
+                  onSelect={() => apply(api.selectFolder(level, folder.id))}
+                  onRename={(isRenaming) => setRenaming(isRenaming ? folder.id : null)}
+                  apply={apply}
+                />
+              ))}
+              {isCreating && (
+                <div className={`${ROW} pr-2`}>
+                  <span className="flex size-4 shrink-0 items-center justify-center">
+                    <FolderPlus aria-hidden className="size-3.5 text-tier" />
+                  </span>
+                  <NameInput
+                    label="Name of the new folder"
+                    initial=""
+                    onSubmit={(title) => {
+                      setCreating(null)
+                      apply(api.createFolder(directoryId, title))
+                    }}
+                    onCancel={() => setCreating(null)}
+                  />
+                </div>
+              )}
+              {column.folders.length > 0 && column.threads.length > 0 && (
+                <hr className="my-1 border-line" />
+              )}
+              {column.threads.map((thread, index) => (
+                <ThreadRow
+                  key={thread.id}
+                  thread={thread}
+                  slot={column.folders.length + index + 1}
+                  showSlot={isShowingSlots}
+                  alias={aliases && (aliases.get(thread.environmentId) ?? thread.host)}
+                  isOpen={
+                    thread.id === props.openThread?.id &&
+                    thread.environmentId === props.openThread.environmentId
+                  }
+                  isRail={isRail}
+                  targets={targets}
+                  drag={dragSource({ kind: "thread", id: thread.id, folderId: thread.folderId })}
+                  onOpen={() => props.onOpen(level, thread)}
+                  onMove={(folderId) => apply(api.moveThread(thread.id, folderId))}
+                />
+              ))}
+              {empty && <p className="p-3 text-muted">{empty}</p>}
+            </div>
+          </nav>
         )
       })}
-      <Threads
-        threads={state.threads}
-        aliases={state.hosts.length > 1 ? hostAliases(state.hosts) : null}
-        title={selected ?? "Threads"}
-        hint={hint(keybindings, 0)}
-        showSlots={showSlots(keybindings, 0, props.heldModifiers, props.pendingTier)}
-        isActive={state.focus > state.columns.length}
-        openThread={props.openThread}
-        targets={manual.map(({ group, titles }) => ({ id: group.id, label: titles.join(" / ") }))}
-        onOpen={props.onOpen}
-        onMove={props.onMove}
-      />
     </div>
   )
 }

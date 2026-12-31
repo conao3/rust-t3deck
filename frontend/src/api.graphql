@@ -1,33 +1,25 @@
-fragment Group on Group {
+# Folders nest up to seven deep.
+fragment Folders on Folder {
   id
   title
-  kind
-  rule {
-    kind
-    value
-  }
-  threads
-  splits
-}
-
-# Trees have at most eight tiers.
-fragment Groups on Group {
-  ...Group
-  groups {
-    ...Group
-    groups {
-      ...Group
-      groups {
-        ...Group
-        groups {
-          ...Group
-          groups {
-            ...Group
-            groups {
-              ...Group
-              groups {
-                ...Group
-              }
+  folders {
+    id
+    title
+    folders {
+      id
+      title
+      folders {
+        id
+        title
+        folders {
+          id
+          title
+          folders {
+            id
+            title
+            folders {
+              id
+              title
             }
           }
         }
@@ -38,8 +30,7 @@ fragment Groups on Group {
 
 fragment Keybindings on Keybindings {
   os
-  tiers
-  leaf
+  levels
   prefix
   next
   previous
@@ -67,30 +58,29 @@ fragment State on DeckState {
     primary
     threadCount
   }
-  projects {
-    id
-    title
-  }
   columns {
-    tier
+    level
+    isOpen
+    directoryId
     title
-    selected
-    groups {
+    selectedFolderId
+    folders {
       id
       title
-      generated
-      count
+      itemCount
+      folderCount
+      threadCount
     }
-  }
-  threads {
-    id
-    environmentId
-    host
-    title
-    indicator
-    pinned
-    settled
-    groupId
+    threads {
+      id
+      environmentId
+      host
+      title
+      indicator
+      pinned
+      settled
+      folderId
+    }
   }
   focus
   shortcuts {
@@ -100,16 +90,17 @@ fragment State on DeckState {
   }
   config {
     preferences {
+      levels
       showSettled
       compactRails
-      toggledTiers
+      toggledLevels
       proxyPort
     }
     keybindings {
       ...Keybindings
     }
-    groups {
-      ...Groups
+    folders {
+      ...Folders
     }
   }
 }
@@ -120,7 +111,7 @@ fragment Resolution on KeyResolution {
   ignored
   stage {
     awaiting
-    tier
+    level
   }
 }
 
@@ -140,17 +131,6 @@ query Presets {
   }
 }
 
-query Templates {
-  templates {
-    id
-    title
-    description
-    groups {
-      ...Groups
-    }
-  }
-}
-
 query CheckKeybindings($keybindings: KeybindingsInput!) {
   checkKeybindings(keybindings: $keybindings) {
     problems
@@ -160,10 +140,6 @@ query CheckKeybindings($keybindings: KeybindingsInput!) {
       second
     }
   }
-}
-
-query CheckGroups($groups: [GroupInput!]!) {
-  checkGroups(groups: $groups)
 }
 
 query ResolveKey($stage: KeyStageInput!, $key: KeyInput!, $keybindings: KeybindingsInput) {
@@ -185,14 +161,50 @@ mutation PressKey($stage: KeyStageInput!, $key: KeyInput!, $openThread: String) 
   }
 }
 
-mutation SelectItem($tier: Int!, $id: String!) {
-  selectItem(tier: $tier, id: $id) {
+mutation SelectFolder($level: Int!, $folderId: String!) {
+  selectFolder(level: $level, folderId: $folderId) {
     ...State
   }
 }
 
-mutation MoveThread($threadId: String!, $groupId: String) {
-  moveThread(threadId: $threadId, groupId: $groupId) {
+mutation OpenThread($level: Int!, $threadId: String!) {
+  openThread(level: $level, threadId: $threadId) {
+    ...State
+  }
+}
+
+mutation CreateFolder($parentId: String, $title: String!) {
+  createFolder(parentId: $parentId, title: $title) {
+    ...State
+  }
+}
+
+mutation RenameFolder($id: String!, $title: String!) {
+  renameFolder(id: $id, title: $title) {
+    ...State
+  }
+}
+
+mutation DeleteFolder($id: String!) {
+  deleteFolder(id: $id) {
+    ...State
+  }
+}
+
+mutation MoveFolder($id: String!, $targetParentId: String) {
+  moveFolder(id: $id, targetParentId: $targetParentId) {
+    ...State
+  }
+}
+
+mutation ReorderFolder($id: String!, $direction: Int!) {
+  reorderFolder(id: $id, direction: $direction) {
+    ...State
+  }
+}
+
+mutation MoveThread($threadId: String!, $targetFolderId: String) {
+  moveThread(threadId: $threadId, targetFolderId: $targetFolderId) {
     ...State
   }
 }
@@ -203,22 +215,6 @@ mutation SyncRemoteHosts($hosts: [RemoteHostInput!]!) {
 
 mutation ApplyRemoteHostItems($environmentId: String!, $itemsJson: [String!]!) {
   applyRemoteHostItems(environmentId: $environmentId, itemsJson: $itemsJson)
-}
-
-mutation SaveGroups($groups: [GroupInput!]!) {
-  saveGroups(groups: $groups) {
-    __typename
-    ...State
-    ... on Rejection {
-      problems
-    }
-  }
-}
-
-mutation ApplyTemplate($template: Template!) {
-  applyTemplate(template: $template) {
-    ...State
-  }
 }
 
 mutation SaveKeybindings($keybindings: KeybindingsInput!) {

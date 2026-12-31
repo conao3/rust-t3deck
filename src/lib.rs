@@ -1,4 +1,4 @@
-//! `t3deck` shows the T3 Code web UI next to a multi-tier sidebar with the threads of all its hosts.
+//! `t3deck` shows the T3 Code web UI next to a sidebar of folders with the threads of all its hosts.
 
 pub mod app;
 pub mod bridge;
@@ -15,7 +15,7 @@ pub mod stream;
 pub mod tree;
 pub mod upstream;
 
-/// A tier, slot or index of the Lean core. All of them are small.
+/// A level, slot or index of the Lean core. All of them are small.
 fn number(value: leanfran::Nat) -> u32 {
     u64::try_from(value)
         .ok()

@@ -5,63 +5,111 @@ open Plausible
 
 namespace Trees
 
+/-! Lean derives no equality for a type that is nested in a list of itself. -/
+
+mutual
+  def decideFolder : (a b : model.Folder) → Decidable (a = b)
+    | ⟨id, title, threads, folders⟩, ⟨id', title', threads', folders'⟩ =>
+      match decEq id id', decEq title title', decEq threads threads', decideFolders folders folders' with
+      | isTrue a, isTrue b, isTrue c, isTrue d => isTrue (by rw [a, b, c, d])
+      | isFalse a, _, _, _ => isFalse (by simp [a])
+      | _, isFalse a, _, _ => isFalse (by simp [a])
+      | _, _, isFalse a, _ => isFalse (by simp [a])
+      | _, _, _, isFalse a => isFalse (by simp [a])
+  def decideFolders : (a b : List model.Folder) → Decidable (a = b)
+    | [], [] => isTrue rfl
+    | [], _ :: _ => isFalse (by simp)
+    | _ :: _, [] => isFalse (by simp)
+    | a :: as, b :: bs =>
+      match decideFolder a b, decideFolders as bs with
+      | isTrue x, isTrue y => isTrue (by rw [x, y])
+      | isFalse x, _ => isFalse (by simp [x])
+      | _, isFalse x => isFalse (by simp [x])
+end
+
+instance : DecidableEq model.Folder := decideFolder
+
+deriving instance DecidableEq for model.Directory
+
 def pick {α : Type} (first : α) (rest : List α) : Gen α := do
   let index ← Gen.choose Nat 0 rest.length (by omega)
   pure ((first :: rest).getD index.val first)
 
-def some? {α : Type} (max : Nat) (value : Gen α) : Gen (List α) := do
-  let count ← Gen.choose Nat 0 max (by omega)
-  (List.range count.val).mapM fun _ => value
+def shuffle {α : Type} (xs : List α) : Gen (List α) :=
+  xs.foldlM (init := []) fun done x => do
+    let index ← Gen.choose Nat 0 done.length (by omega)
+    pure (done.take index.val ++ x :: done.drop index.val)
 
-/-- Few names, so that rules, parents and paths often match. -/
-def names : List String := ["b", "c", "d"]
+/-- Few names, so that folders, threads and paths often match. -/
+def folderNames : List String := ["a", "b", "c", "d", "e"]
+
+def threadNames : List String := ["s", "t", "u", "v"]
 
 instance (priority := high) : Arbitrary String where
-  arbitrary := pick "a" (names ++ ["", " "])
+  arbitrary := pick "a" (folderNames ++ folderNames ++ threadNames ++ ["f", "", " "])
 
-instance (priority := high) : Arbitrary (List Char) where
-  arbitrary := some? 6 (pick 'a' ['b', 'A', 'B', '#', ' ', ',', '-', 'é'])
+/-- Each folder goes to Root or into one of the folders before it. -/
+def nest : List model.Folder → Gen (List model.Folder)
+  | [] => pure []
+  | folder :: rest => do
+    let others ← nest rest
+    match others with
+    | [] => pure [folder]
+    | ⟨id, title, threads, folders⟩ :: more =>
+      match (← Gen.choose Nat 0 2 (by omega)).val with
+      | 0 => pure (folder :: others)
+      | 1 => pure (⟨id, title, threads, folders ++ [folder]⟩ :: more)
+      | _ => pure (⟨folder.id, folder.title, folder.threads, others⟩ :: [])
 
-def titles : List String := ["b #a", "#A c", "c #ab", "#b"]
+/-- Folders around the greatest depth. -/
+def chain : Nat → List model.Folder
+  | 0 => []
+  | depth + 1 => [⟨"n" ++ toString depth, "n", [], chain depth⟩]
 
-instance (priority := high) : Arbitrary model.Thread where
+/-- Mostly folders that can be stored. The others repeat an id or a thread, or miss an id or a title. -/
+def forest : Gen (List model.Folder) := do
+  let ids ← shuffle folderNames
+  let threads ← shuffle threadNames
+  let count ← Gen.choose Nat 0 5 (by omega)
+  let folders ← (ids.take count.val).mapM fun id => do
+    let index ← Gen.choose Nat 0 5 (by omega)
+    pure (id, (threads.drop index.val).take 1)
+  let step (state : List model.Folder × List String) (folder : String × List String) :=
+    let fresh := folder.2.filter fun thread => !state.2.contains thread
+    (state.1 ++ [⟨folder.1, folder.1, fresh, []⟩], state.2 ++ fresh)
+  let folders ← nest (folders.foldl step ([], [])).1
+  match (← Gen.choose Nat 0 13 (by omega)).val with
+  | 0 => pure (folders ++ [⟨"a", "a", [], []⟩])
+  | 1 => pure (folders ++ [⟨"f", "f", ["s", "t"], []⟩])
+  | 2 => pure (folders ++ [⟨"", "f", [], []⟩])
+  | 3 => pure (folders ++ [⟨"f", " ", [], []⟩])
+  | 4 | 5 => pure (folders ++ chain (6 + (← Gen.choose Nat 0 3 (by omega)).val))
+  | _ => pure folders
+
+instance (priority := high) : Arbitrary (List model.Folder) where
+  arbitrary := forest
+
+instance (priority := high) : Arbitrary model.Filer where
   arbitrary := do
-    let project ← pick "a" names
-    pure ⟨← pick "a" names, ← pick "a" titles, project, project, ← pick "a" names,
-      ← pick .idle [.input, .working, .done], ← pick true [false], ← pick true [false]⟩
-
-instance (priority := high) : Arbitrary model.Kind where
-  arbitrary := do
-    match (← Gen.choose Nat 0 6 (by omega)).val with
-    | 0 => pure (.auto .unassigned)
-    | 1 => pure (.auto (.tag (← pick "a" names)))
-    | 2 => pure (.auto (.project (← pick "a" names)))
-    | 3 => pure (.auto .all)
-    | _ => pure (.manual (← some? 3 (pick "a" names)))
-
-/-- Groups with a parent before them. Every third tree gets one more group, which can repeat an id,
-miss a title or have an unknown parent. -/
-instance (priority := high) : Arbitrary (List model.Group) where
-  arbitrary := do
-    let ids := ["a", "b", "c", "d"]
+    let threads ← shuffle threadNames
     let count ← Gen.choose Nat 0 4 (by omega)
-    let groups ← (List.range count.val).mapM fun index => do
-      pure (⟨ids.getD index "a", ← pick "" (ids.take index), "t", ← Arbitrary.arbitrary,
-        ← some? 1 (pick .project [.host, .status])⟩ : model.Group)
-    if (← Gen.choose Nat 0 2 (by omega)).val = 0 then
-      let extra : model.Group := ⟨← Arbitrary.arbitrary, ← Arbitrary.arbitrary, ← Arbitrary.arbitrary,
-        .auto .all, ← some? 9 (pick .project [])⟩
-      pure (groups ++ [extra])
-    else pure groups
+    pure ⟨← forest, threads.take count.val⟩
 
-instance (priority := high) : Arbitrary model.Tree where
-  arbitrary := do
-    pure ⟨← Arbitrary.arbitrary, [⟨"b", "b"⟩, ⟨"a", "a"⟩], [⟨"c", "c"⟩],
-      ← some? 5 Arbitrary.arbitrary⟩
+def somePath : Gen (List String) := do
+  let ids ← shuffle folderNames
+  let count ← Gen.choose Nat 0 3 (by omega)
+  pure (ids.take count.val)
 
-instance (priority := high) : Arbitrary model.Node where
+instance (priority := high) : Arbitrary model.Cursor where
   arbitrary := do
-    let threads ← some? 5 Arbitrary.arbitrary
-    pure ⟨← pick "a" names, "a", true, ← some? 2 (pick .project [.host, .status]), threads, threads⟩
+    pure ⟨← somePath, (← Gen.choose Nat 0 3 (by omega)).val, ← pick true [false]⟩
+
+instance (priority := high) : Arbitrary model.Column where
+  arbitrary := do
+    let folders ← shuffle folderNames
+    let threads ← shuffle threadNames
+    let count ← Gen.choose Nat 0 4 (by omega)
+    let selected ← pick none (folderNames.map some)
+    pure ⟨1, true, none, folders.take count.val, threads.take count.val, selected⟩
 
 end Trees

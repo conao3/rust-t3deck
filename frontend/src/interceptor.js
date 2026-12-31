@@ -1,4 +1,5 @@
-const IDLE = { awaiting: "IDLE", tier: 0 }
+const IDLE = { awaiting: "IDLE", level: 0 }
+const LAST_LEVEL = 8
 const SHIFTED = "!@#$%^&*("
 const MODIFIERS =
   /^(Shift|Control|Alt|Meta|AltGraph|CapsLock|NumLock|Super|Hyper|OS|Fn|FnLock|ScrollLock|Symbol|SymbolLock)$/
@@ -58,7 +59,9 @@ export function createInterceptor() {
   /** The stage after a key that the deck takes, or null for a key of the page. */
   const next = (event, altGraph) => {
     const digit = digitOf(event)
-    if (stage.awaiting === "TIER") return digit === null ? IDLE : { awaiting: "SLOT", tier: digit }
+    if (stage.awaiting === "LEVEL") {
+      return digit && digit <= LAST_LEVEL ? { awaiting: "SLOT", level: digit } : IDLE
+    }
     if (stage.awaiting === "SLOT") return IDLE
     if (altGraph) return null
     const modifiers = modifiersOf(event)
@@ -66,7 +69,7 @@ export function createInterceptor() {
     const character = characterOf(event)
     if (character === null) return null
     const chord = modifiers + character
-    if (chord === config.prefix) return { awaiting: "TIER", tier: 0 }
+    if (chord === config.prefix) return { awaiting: "LEVEL", level: 0 }
     return config.columnNav.includes(chord) ? IDLE : null
   }
 

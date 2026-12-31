@@ -76,12 +76,11 @@ impl Page {
     }
 }
 
-fn titles(column: &Value) -> Vec<&str> {
-    let groups = column["groups"].as_array().unwrap();
-    groups
-        .iter()
-        .map(|group| group["title"].as_str().unwrap())
-        .collect()
+/// The ids or titles of the folders or threads of a column.
+fn texts<'a>(column: &'a Value, list: &str, field: &str) -> Vec<&'a str> {
+    let entries = column[list].as_array().unwrap();
+    let texts = entries.iter().map(|entry| entry[field].as_str().unwrap());
+    texts.collect()
 }
 
 fn key(code: &str, modifier: &str) -> Value {
@@ -91,93 +90,215 @@ fn key(code: &str, modifier: &str) -> Value {
     })
 }
 
+fn thread(id: &str, minute: u32) -> Value {
+    json!({
+        "id": id, "title": id, "status": "running",
+        "updatedAt": format!("2026-01-01T00:{minute:02}:00.000Z"),
+    })
+}
+
+fn host(id: &str, threads: &[Value]) -> Value {
+    let snapshot = json!({"snapshotSequence": 1, "threads": threads});
+    json!({"environmentId": id, "label": format!("{id}.lan"), "snapshotJson": snapshot.to_string()})
+}
+
+/// `open`, `directory`, folder titles and thread ids of every column, from the left.
+fn columns(state: &Value) -> Value {
+    let columns = state["columns"].as_array().unwrap().iter().map(|column| {
+        json!([
+            column["level"],
+            column["title"],
+            column["isOpen"],
+            texts(column, "folders", "title"),
+            texts(column, "threads", "id"),
+        ])
+    });
+    columns.collect()
+}
+
 #[tokio::test]
-async fn keys_select_groups() {
+async fn folders_are_managed_directly() {
     let page = Page::open().await;
-    let state = page.state().await;
+    let empty = json!([[2, "Root", true, [], []], [1, "Level 1", false, [], []],]);
+    assert_eq!(columns(&page.state().await), empty);
+    let hosts = json!({"hosts": [host("alpha", &[thread("t1", 1), thread("t2", 2)])]});
+    page.run("SyncRemoteHosts", hosts).await;
+
+    let run = async |name: &str, field: &str, variables: Value| {
+        page.run(name, variables).await[field].take()
+    };
+    let work = json!({"parentId": null, "title": " Work "});
+    let state = run("CreateFolder", "createFolder", work).await;
+    let expected = json!([
+        [2, "Root", true, ["Work"], ["t2", "t1"]],
+        [1, "Work", true, [], []],
+    ]);
+    assert_eq!(columns(&state), expected);
+    let work = state["columns"][0]["selectedFolderId"].clone();
+    assert_eq!(state["columns"][1]["directoryId"], work);
+    assert_eq!(state["columns"][0]["directoryId"], Value::Null);
+
+    let file = json!({"threadId": "t1", "targetFolderId": work});
+    let state = run("MoveThread", "moveThread", file).await;
+    assert_eq!(state["columns"][1]["threads"][0]["folderId"], work);
+    let item = &state["columns"][0]["folders"][0];
     assert_eq!(
-        titles(&state["columns"][0]),
-        ["All", "Projects", "#routine", "Focus", "Unassigned"]
+        json!([item["itemCount"], item["folderCount"], item["threadCount"]]),
+        json!([1, 0, 1])
     );
-    assert_eq!(state["columns"][0]["selected"], 1);
-    let mut stage = json!({"awaiting": "IDLE", "tier": 0});
+    let front = json!({"parentId": work, "title": "Front"});
+    let state = run("CreateFolder", "createFolder", front).await;
+    let expected = json!([
+        [2, "Root", true, ["Work"], ["t2"]],
+        [1, "Work", true, ["Front"], ["t1"]],
+    ]);
+    assert_eq!(columns(&state), expected);
+    let front = state["columns"][1]["selectedFolderId"].clone();
+
+    let rename = json!({"id": front, "title": "Frontend"});
+    run("RenameFolder", "renameFolder", rename).await;
+    let state = run(
+        "MoveFolder",
+        "moveFolder",
+        json!({"id": front, "targetParentId": null}),
+    )
+    .await;
+    assert_eq!(
+        texts(&state["columns"][0], "folders", "title"),
+        ["Work", "Frontend"]
+    );
+    let up = json!({"id": front, "direction": -1});
+    let state = run("ReorderFolder", "reorderFolder", up).await;
+    assert_eq!(
+        texts(&state["columns"][0], "folders", "title"),
+        ["Frontend", "Work"]
+    );
+    run(
+        "MoveFolder",
+        "moveFolder",
+        json!({"id": front, "targetParentId": work}),
+    )
+    .await;
+
+    let stored = page.stored();
+    for (name, variables, expected) in [
+        (
+            "MoveFolder",
+            json!({"id": work, "targetParentId": front}),
+            "into itself",
+        ),
+        (
+            "MoveThread",
+            json!({"threadId": "t2", "targetFolderId": "gone"}),
+            "no folder",
+        ),
+        (
+            "CreateFolder",
+            json!({"parentId": null, "title": " "}),
+            "needs a name",
+        ),
+        (
+            "ReorderFolder",
+            json!({"id": work, "direction": 2}),
+            "-1 for up",
+        ),
+    ] {
+        let answer = page.request(name, variables).send().await.unwrap();
+        let answer: Value = answer.json().await.unwrap();
+        let message = answer["errors"][0]["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{name}: {message}");
+    }
+    assert_eq!(page.stored(), stored);
+
+    let state = run("DeleteFolder", "deleteFolder", json!({"id": work})).await;
+    assert_eq!(
+        columns(&state)[0],
+        json!([2, "Root", true, ["Frontend"], ["t2", "t1"]])
+    );
+    assert!(!page.stored().contains("t1"));
+}
+
+#[tokio::test]
+async fn keys_and_clicks_select() {
+    let page = Page::open().await;
+    let hosts = json!({"hosts": [host("alpha", &[thread("t1", 1)])]});
+    page.run("SyncRemoteHosts", hosts).await;
+    let created = page.run("CreateFolder", json!({"parentId": null, "title": "A"}));
+    let first = created.await["createFolder"]["columns"][0]["selectedFolderId"].clone();
+    page.run("CreateFolder", json!({"parentId": null, "title": "B"}))
+        .await;
+    let stored = page.stored();
+    let selected = |state: &Value| state["columns"][0]["selectedFolderId"].clone();
+    let mut stage = json!({"awaiting": "IDLE", "level": 0});
     let press = async |stage: &Value, key: Value| {
         let variables = json!({"stage": stage, "key": key, "openThread": null});
         page.run("PressKey", variables).await["pressKey"].take()
     };
-    let pressed = press(&stage, key("Digit3", "M")).await;
-    assert_eq!(pressed["resolution"]["notation"], "M-3");
-    assert_eq!(pressed["state"]["columns"][0]["selected"], 3);
-    assert!(pressed["state"]["revision"].as_u64() > state["revision"].as_u64());
-    for (pressed_key, awaiting) in [
-        (key("KeyX", "C"), "TIER"),
-        (key("Digit1", ""), "SLOT"),
-        (key("Digit4", ""), "IDLE"),
+    let before = page.state().await;
+    let pressed = press(&stage, key("Digit1", "M")).await;
+    assert_eq!(pressed["resolution"]["notation"], "M-1");
+    assert_eq!(selected(&pressed["state"]), first);
+    assert!(pressed["state"]["revision"].as_u64() > before["revision"].as_u64());
+    for (pressed_key, awaiting, opened) in [
+        (key("KeyX", "C"), "LEVEL", Value::Null),
+        (key("Digit2", ""), "SLOT", Value::Null),
+        (key("Digit3", ""), "IDLE", "t1".into()),
     ] {
         let pressed = press(&stage, pressed_key).await;
         stage = pressed["resolution"]["stage"].clone();
         assert_eq!(stage["awaiting"], awaiting);
+        assert_eq!(pressed["openThread"], opened);
     }
-    assert_eq!(page.state().await["columns"][0]["selected"], 4);
-    let selected = page
-        .run("SelectItem", json!({"tier": 1, "id": "all"}))
-        .await;
-    assert_eq!(selected["selectItem"]["columns"][0]["selected"], 1);
-    let unknown = page.run("SelectItem", json!({"tier": 7, "id": "x"})).await;
-    assert_eq!(unknown["selectItem"]["columns"][0]["selected"], 1);
-    assert_eq!(page.stored(), "", "a selection is not a setting");
+    let second = before["columns"][0]["selectedFolderId"].clone();
+    let select = json!({"level": 2, "folderId": second});
+    let state = page.run("SelectFolder", select).await["selectFolder"].take();
+    assert_eq!(selected(&state), second);
+    let unknown = json!({"level": 7, "folderId": "x"});
+    let state = page.run("SelectFolder", unknown).await["selectFolder"].take();
+    assert_eq!(selected(&state), second);
+    let open = json!({"level": 2, "threadId": "t1"});
+    let state = page.run("OpenThread", open).await["openThread"].take();
+    assert_eq!(state["focus"], 2);
+    assert_eq!(page.stored(), stored, "a selection is not a setting");
 }
 
 #[tokio::test]
 async fn settings_are_checked_and_stored() {
     let page = Page::open().await;
-    let mut groups = page.state().await["config"]["groups"].take();
-    groups.as_array_mut().unwrap().push(json!({
-        "id": "job", "title": " Jobs ", "kind": "AUTO", "rule": {"kind": "TAG", "value": "#job"},
-        "groups": [{"id": "job-hand", "title": "By hand", "kind": "MANUAL"}],
-    }));
-    let saved = page.run("SaveGroups", json!({"groups": groups})).await;
-    assert_eq!(saved["saveGroups"]["__typename"], "DeckState");
-    let stored = page.stored();
-    assert!(stored.contains("title = \"Jobs\"") && stored.contains("value = \"job\""));
-
-    groups[0]["id"] = "job".into();
-    let checked = page.run("CheckGroups", json!({"groups": groups})).await;
-    assert!(
-        checked["checkGroups"]
-            .as_str()
+    for title in ["A", "B", "C"] {
+        let columns = page.state().await["columns"].take();
+        // Each folder goes into the one before it.
+        let parent = columns
+            .as_array()
             .unwrap()
-            .contains("two groups")
-    );
-    let refused = page.run("SaveGroups", json!({"groups": groups})).await;
-    assert_eq!(refused["saveGroups"]["__typename"], "Rejection");
-    assert_eq!(page.stored(), stored);
-
-    let moved = json!({"threadId": "t1", "groupId": "job-hand"});
-    page.run("MoveThread", moved).await;
-    assert!(page.stored().contains("\"t1\""));
-    let request = page.request("MoveThread", json!({"threadId": "t1", "groupId": "all"}));
-    let answer: Value = request.send().await.unwrap().json().await.unwrap();
-    assert!(
-        answer["errors"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("not a manual group")
-    );
-    page.run("MoveThread", json!({"threadId": "t1", "groupId": null}))
-        .await;
-    assert!(!page.stored().contains("\"t1\""));
-
-    let preferences = json!({"showSettled": true, "compactRails": true, "toggledTiers": [2, 2, 99], "proxyPort": 5000});
-    let saved = page
-        .run("SavePreferences", json!({"preferences": preferences}))
-        .await;
-    let kept = &saved["savePreferences"]["config"]["preferences"];
-    assert_eq!(kept["toggledTiers"], json!([2]));
+            .iter()
+            .rev()
+            .find_map(|column| column["selectedFolderId"].as_str());
+        page.run("CreateFolder", json!({"parentId": parent, "title": title}))
+            .await;
+    }
+    let preferences = |levels: u32| {
+        json!({"preferences": {
+            "levels": levels, "showSettled": true, "compactRails": true,
+            "toggledLevels": [2, 2, 99], "proxyPort": 5000,
+        }})
+    };
+    let saved = page.run("SavePreferences", preferences(3)).await["savePreferences"].take();
+    let kept = &saved["config"]["preferences"];
+    assert_eq!(kept["toggledLevels"], json!([2]));
     assert_eq!(kept["showSettled"], true);
-
-    let applied = page.run("ApplyTemplate", json!({"template": "DEEP"})).await;
-    assert_eq!(titles(&applied["applyTemplate"]["columns"][0])[0], "Hosts");
+    assert_eq!(saved["columns"].as_array().unwrap().len(), 3);
+    assert_eq!(saved["shortcuts"]["digits"], json!(["C-", "M-", "C-M-"]));
+    let folders = saved["config"]["folders"].clone();
+    assert_eq!(folders[0]["folders"][0]["title"], "B");
+    // Fewer levels hide folders, and nothing is lost.
+    let saved = page.run("SavePreferences", preferences(2)).await["savePreferences"].take();
+    assert_eq!(saved["columns"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["config"]["folders"], folders);
+    let refused = page.request("SavePreferences", preferences(9));
+    let refused: Value = refused.send().await.unwrap().json().await.unwrap();
+    let message = refused["errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("from 2 to 8 levels"), "{message}");
 
     let again = app::start(options(&page.home)).await.unwrap();
     let state: Value = page
@@ -198,59 +319,40 @@ async fn keybindings_are_checked_by_the_core() {
     let presets = page.run("Presets", json!({})).await["presets"].take();
     assert_eq!(presets.as_array().unwrap().len(), 3);
     let mut keybindings = presets[2]["keybindings"].clone();
-    keybindings["tiers"][1] = "C-".into();
+    keybindings["levels"][1] = "C-".into();
     let check = json!({"keybindings": keybindings});
     let checked = page.run("CheckKeybindings", check.clone()).await;
     assert_eq!(
         checked["checkKeybindings"]["conflicts"],
-        json!([{"stroke": "C-1..9", "first": "tier 2", "second": "threads"}])
+        json!([{"stroke": "C-1..9", "first": "level 1", "second": "level 2"}])
     );
     let refused = page.run("SaveKeybindings", check).await;
     assert_eq!(
         refused["saveKeybindings"]["problems"],
-        json!(["C-1..9 is bound to tier 2 and threads."])
+        json!(["C-1..9 is bound to level 1 and level 2."])
     );
-    keybindings["tiers"][1] = "s-C-".into();
+    keybindings["levels"][1] = "s-C-".into();
     let saved = page
         .run("SaveKeybindings", json!({"keybindings": keybindings}))
         .await;
     assert_eq!(saved["saveKeybindings"]["shortcuts"]["digits"][1], "C-s-");
-    let idle = json!({"awaiting": "IDLE", "tier": 0});
+    let idle = json!({"awaiting": "IDLE", "level": 0});
     let resolve = async |keybindings: Value| {
         let variables =
-            json!({"stage": idle, "key": key("Digit2", "M"), "keybindings": keybindings});
+            json!({"stage": idle, "key": key("Digit2", "C"), "keybindings": keybindings});
         page.run("ResolveKey", variables).await["resolveKey"]["action"].take()
     };
-    assert_eq!(resolve(Value::Null).await, "Select slot 2 of tier 1");
-    keybindings["tiers"][0] = "".into();
+    assert_eq!(resolve(Value::Null).await, "Select slot 2 of level 1");
+    keybindings["levels"][0] = "".into();
     assert_eq!(resolve(keybindings).await, "Left to T3 Code");
-    let templates = page.run("Templates", json!({})).await;
-    for template in templates["templates"].as_array().unwrap() {
-        let groups = json!({"groups": template["groups"]});
-        assert_eq!(
-            page.run("CheckGroups", groups).await["checkGroups"],
-            Value::Null
-        );
-    }
 }
 
 #[tokio::test]
 async fn remote_hosts_come_from_the_page() {
     let page = Page::open().await;
-    let thread = |id: &str, minute: u32| {
-        json!({
-            "id": id, "projectId": format!("{id}-project"), "title": id, "status": "running",
-            "updatedAt": format!("2026-01-01T00:{minute:02}:00.000Z"),
-        })
-    };
-    let host = |id: &str, minute: u32| {
-        let snapshot = json!({
-            "snapshotSequence": 1, "threads": [thread(id, minute)],
-            "projects": [{"id": format!("{id}-project"), "title": "demo-app"}],
-        });
-        json!({"environmentId": id, "label": format!("{id}.lan"), "snapshotJson": snapshot.to_string()})
-    };
-    let hosts = json!({"hosts": [host("alpha", 1), host("beta", 2)]});
+    let hosts = json!({"hosts": [
+        host("alpha", &[thread("alpha", 1)]), host("beta", &[thread("beta", 2)]),
+    ]});
     let synced = page.run("SyncRemoteHosts", hosts).await;
     assert_eq!(synced["syncRemoteHosts"], true);
     let state = page.state().await;
@@ -261,31 +363,12 @@ async fn remote_hosts_come_from_the_page() {
             {"environmentId": "beta", "label": "beta.lan", "primary": false, "threadCount": 1},
         ])
     );
-    assert_eq!(state["threads"][0]["environmentId"], "beta");
-    assert_eq!(state["threads"][0]["host"], "beta.lan");
+    let root = &state["columns"][0];
+    assert_eq!(texts(root, "threads", "environmentId"), ["beta", "alpha"]);
+    assert_eq!(root["threads"][0]["host"], "beta.lan");
 
-    let projects = page
-        .run("SelectItem", json!({"tier": 1, "id": "projects"}))
-        .await["selectItem"]
-        .take();
-    assert_eq!(titles(&projects["columns"][1]), ["demo-app"]);
-    assert_eq!(projects["columns"][1]["groups"][0]["count"], 2);
-    page.run("ApplyTemplate", json!({"template": "DEEP"})).await;
-    page.run("SelectItem", json!({"tier": 1, "id": "hosts"}))
-        .await;
-    let split = page
-        .run(
-            "SelectItem",
-            json!({"tier": 2, "id": "hosts/host:alpha.lan"}),
-        )
-        .await["selectItem"]
-        .take();
-    assert_eq!(titles(&split["columns"][1]), ["alpha.lan", "beta.lan"]);
-    assert_eq!(titles(&split["columns"][2]), ["demo-app"]);
-    assert_eq!(split["threads"].as_array().unwrap().len(), 1);
-
-    let stage = json!({"awaiting": "IDLE", "tier": 0});
-    let press = json!({"stage": stage, "key": key("Digit1", "C"), "openThread": null});
+    let stage = json!({"awaiting": "IDLE", "level": 0});
+    let press = json!({"stage": stage, "key": key("Digit2", "M"), "openThread": null});
     let pressed = page.run("PressKey", press).await["pressKey"].take();
     assert_eq!(pressed["openThread"], "alpha");
     assert_eq!(pressed["openEnvironmentId"], "alpha");
@@ -355,11 +438,11 @@ async fn a_change_reaches_the_events_at_once() {
         .http
         .get(format!("{}api/events", page.running.deck_url));
     let mut events = events.send().await.unwrap().bytes_stream();
-    page.run("SelectItem", json!({"tier": 1, "id": "focus"}))
+    page.run("CreateFolder", json!({"parentId": null, "title": "Seen"}))
         .await;
     let mut seen = String::new();
     let wait = async {
-        while !seen.contains("\"selected\":4") {
+        while !seen.contains("\"title\":\"Seen\"") {
             seen += std::str::from_utf8(&events.next().await.unwrap().unwrap()).unwrap();
         }
     };

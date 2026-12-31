@@ -1,6 +1,6 @@
 //! The remote hosts of the embedded T3 Code, and one list of the threads of all hosts.
 
-use crate::shell::{Project, Shell, ThreadRow, sort};
+use crate::shell::{Shell, ThreadRow, sort};
 use async_graphql::{InputObject, SimpleObject};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -15,8 +15,8 @@ const REPLAY: Duration = Duration::from_secs(30);
 pub struct RemoteHostInput {
     pub environment_id: String,
     pub label: String,
-    /// The JSON text of a shell snapshot with `snapshotSequence`, `projects` and `threads`. Without
-    /// one, the host keeps the threads that it has
+    /// The JSON text of a shell snapshot with `snapshotSequence` and `threads`. Without one, the host
+    /// keeps the threads that it has
     pub snapshot_json: Option<String>,
 }
 
@@ -24,7 +24,7 @@ pub struct RemoteHostInput {
 #[derive(Debug, Clone, PartialEq, Eq, SimpleObject)]
 pub struct Host {
     pub environment_id: String,
-    /// What host rules compare and host groups are named after. Every host has its own
+    /// Every host has its own
     pub label: String,
     /// Whether this is the server that the deck follows itself
     pub primary: bool,
@@ -122,7 +122,6 @@ pub struct Primary<'a> {
 pub struct Merged {
     /// The primary host, then the others by label
     pub hosts: Vec<Host>,
-    pub projects: Vec<Project>,
     pub threads: Vec<ThreadRow>,
 }
 
@@ -145,7 +144,7 @@ impl Merged {
         let mut labels = HashSet::new();
         let mut known = HashSet::new();
         for (index, (label, id, shell)) in std::iter::once(first).chain(others).enumerate() {
-            // Hosts are told apart by their label, and rules ignore its case.
+            // People tell hosts apart by their label.
             let mut label = label.to_string();
             if !labels.insert(label.to_lowercase()) {
                 let short: String = id.chars().take(8).collect();
@@ -153,15 +152,11 @@ impl Merged {
                 labels.insert(label.to_lowercase());
             }
             let mut threads = shell.map_or_else(Vec::new, |shell| shell.threads(show_settled));
-            // Groups name threads by id alone. Two hosts share one only when their data was copied.
+            // Folders name threads by id alone. Two hosts share one only when their data was copied.
             threads.retain(|thread| known.insert(thread.id.clone()));
             for thread in &mut threads {
                 thread.environment_id = id.to_string();
                 thread.host.clone_from(&label);
-            }
-            let mut projects = shell.map_or_else(Vec::new, Shell::projects);
-            for project in &mut projects {
-                project.environment_id = id.to_string();
             }
             if !label.is_empty() {
                 merged.hosts.push(Host {
@@ -171,7 +166,6 @@ impl Merged {
                     thread_count: threads.len().try_into().unwrap_or(u32::MAX),
                 });
             }
-            merged.projects.append(&mut projects);
             merged.threads.append(&mut threads);
         }
         sort(&mut merged.threads);
@@ -190,13 +184,13 @@ mod tests {
 
     fn thread(id: &str, minute: u32) -> Value {
         json!({
-            "id": id, "projectId": "p", "title": id, "status": "completed",
+            "id": id, "title": id, "status": "completed",
             "updatedAt": format!("2026-01-01T00:{minute:02}:00.000Z"),
         })
     }
 
     fn snapshot(sequence: u64, threads: &[Value]) -> Value {
-        json!({"snapshotSequence": sequence, "projects": [{"id": "p", "title": "Deck"}], "threads": threads})
+        json!({"snapshotSequence": sequence, "threads": threads})
     }
 
     fn updated(sequence: u64, id: &str) -> Value {

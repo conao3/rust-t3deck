@@ -42,13 +42,12 @@ instance (priority := high) : Arbitrary model.Keymap where
     let keep {α : Type} (value : α) : Gen (Option α) := do
       pure (if (← Gen.choose Nat 0 3 (by omega)).val = 0 then none else some value)
     let count ← Gen.choose Nat 0 8 (by omega)
-    let tiers ← (modifiers.take count.val).mapM keep
+    let levels ← (modifiers.take count.val).mapM keep
     let keys ← shuffle ['x', 'n', 'p', 'b', 'f', '0', '/']
     let chord (index : Nat) : Gen (Option model.Chord) := do
       let m ← pick ⟨true, false, false, false⟩ (allModifiers.filter fun m => m.ctrl || m.alt || m.super)
       keep ⟨m, keys.getD index 'x'⟩
-    pure ⟨tiers, ← keep (modifiers.getD 9 ⟨true, true, true, true⟩), ← chord 0, ← chord 1, ← chord 2,
-      ← chord 3, ← chord 4⟩
+    pure ⟨levels, ← chord 0, ← chord 1, ← chord 2, ← chord 3, ← chord 4⟩
 
 /-- Bindings that share strokes often. -/
 instance (priority := high) : Arbitrary model.Stroke where

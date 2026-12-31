@@ -1,13 +1,16 @@
 //! The settings file.
 
-use crate::keys::{Keybindings, Os, TIERS};
-use crate::tree::{Dimension, Group, GroupKind, Rule, RuleKind, assign, problem};
+use crate::keys::{Keybindings, Os};
+use crate::tree::{Folder, MAX_LEVELS, problem};
 use async_graphql::{InputObject, SimpleObject};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const VERSION: u32 = 1;
+
+/// The fewest levels: Root, and the folder that is selected there.
+const MIN_LEVELS: u8 = 2;
 
 /// Browsers keep the settings and the session of T3 Code per origin, so the port should not change.
 pub const DEFAULT_PROXY_PORT: u16 = 4774;
@@ -16,11 +19,13 @@ pub const DEFAULT_PROXY_PORT: u16 = 4774;
 #[graphql(input_name = "PreferencesInput")]
 #[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
 pub struct Preferences {
+    /// The number of columns, from 2 to 8. Folders below the last one stay stored
+    pub levels: u8,
     pub show_settled: bool,
-    /// Shrink every group column except the last one
+    /// Shrink the columns from level 3 up
     pub compact_rails: bool,
-    /// Tiers whose width is the opposite of what `compactRails` asks for
-    pub toggled_tiers: Vec<u32>,
+    /// Levels whose width is the opposite of what `compactRails` asks for
+    pub toggled_levels: Vec<u8>,
     /// The first choice for the port of the deck and the embedded T3 Code, used from the next start
     pub proxy_port: u16,
 }
@@ -28,9 +33,10 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            levels: MIN_LEVELS,
             show_settled: false,
             compact_rails: false,
-            toggled_tiers: Vec::new(),
+            toggled_levels: Vec::new(),
             proxy_port: DEFAULT_PROXY_PORT,
         }
     }
@@ -45,8 +51,9 @@ pub struct Config {
     pub preferences: Preferences,
     #[serde(default = "default_keybindings")]
     pub keybindings: Keybindings,
+    /// The folders in Root. Threads that are in no folder are in Root
     #[serde(default)]
-    pub groups: Vec<Group>,
+    pub folders: Vec<Folder>,
 }
 
 fn default_keybindings() -> Keybindings {
@@ -59,7 +66,7 @@ impl Default for Config {
             version: VERSION,
             preferences: Preferences::default(),
             keybindings: default_keybindings(),
-            groups: Template::Default.groups(),
+            folders: Vec::new(),
         }
     }
 }
@@ -102,17 +109,21 @@ impl Config {
 
     /// The same settings in canonical form, or why they cannot be used.
     pub fn validated(mut self) -> Result<Self, Vec<String>> {
-        for group in &mut self.groups {
-            group.normalize();
-        }
-        if let Some(problem) = problem(&self.groups) {
+        self.folders.iter_mut().for_each(Folder::normalize);
+        if let Some(problem) = problem(&self.folders) {
             return Err(vec![problem]);
         }
-        self.keybindings = self.keybindings.validated()?;
-        let tiers = &mut self.preferences.toggled_tiers;
-        tiers.retain(|tier| (1..=TIERS as u32).contains(tier));
-        tiers.sort_unstable();
-        tiers.dedup();
+        let levels = self.preferences.levels;
+        if !(MIN_LEVELS..=MAX_LEVELS).contains(&levels) {
+            return Err(vec![format!(
+                "The sidebar has from {MIN_LEVELS} to {MAX_LEVELS} levels, not {levels}."
+            )]);
+        }
+        self.keybindings = self.keybindings.validated(levels)?;
+        let toggled = &mut self.preferences.toggled_levels;
+        toggled.retain(|level| (1..=MAX_LEVELS).contains(level));
+        toggled.sort_unstable();
+        toggled.dedup();
         Ok(self)
     }
 
@@ -130,120 +141,9 @@ impl Config {
         Ok(())
     }
 
-    pub fn move_thread(&mut self, thread: &str, target: Option<String>) {
-        self.groups = assign(&self.groups, thread, target);
-    }
-}
-
-/// A tree to start from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, async_graphql::Enum)]
-pub enum Template {
-    /// Two tiers: everything, projects, routines and threads by hand
-    Default,
-    /// Three tiers: work areas, projects and status
-    Workspace,
-    /// Four tiers: areas, hosts, projects and status
-    Deep,
-}
-
-impl Template {
-    pub const ALL: [Template; 3] = [Template::Default, Template::Workspace, Template::Deep];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Template::Default => "2-Tier Default",
-            Template::Workspace => "3-Tier Workspace",
-            Template::Deep => "4-Tier Deep Deck",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Template::Default => {
-                "Everything, one group per project, #routine and a group filled by hand"
-            }
-            Template::Workspace => "What runs now, projects by status and tagged areas",
-            Template::Deep => "Hosts, their projects and the status of each project",
-        }
-    }
-
-    pub fn groups(self) -> Vec<Group> {
-        use Dimension::{Host, Project, Status};
-        let all = || Group::auto("all", "All", RuleKind::All, "");
-        let focus = || Group::manual("focus", "Focus");
-        let unassigned = || Group::auto("unassigned", "Unassigned", RuleKind::Unassigned, "");
-        let routine = || Group::auto("routine", "#routine", RuleKind::Tag, "routine");
-        let status =
-            |id: &str, title: &str, value: &str| Group::auto(id, title, RuleKind::Status, value);
-        match self {
-            Template::Default => vec![
-                all(),
-                Group::auto("projects", "Projects", RuleKind::All, "").split(&[Project]),
-                routine(),
-                focus(),
-                unassigned(),
-            ],
-            Template::Workspace => vec![
-                Group::manual("now", "Now").with(vec![
-                    status("now-input", "Needs input", "input").split(&[Project]),
-                    status("now-working", "Working", "working").split(&[Project]),
-                    Group::auto("now-pinned", "Pinned", RuleKind::Pinned, "").split(&[Project]),
-                ]),
-                Group::auto("projects", "Projects", RuleKind::All, "").split(&[Project, Status]),
-                Group::manual("areas", "Areas").with(vec![
-                    Group::auto("job", "#job", RuleKind::Tag, "job").split(&[Status]),
-                    routine().split(&[Status]),
-                ]),
-                focus(),
-                unassigned(),
-            ],
-            Template::Deep => vec![
-                Group::auto("hosts", "Hosts", RuleKind::All, "").split(&[Host, Project, Status]),
-                Group::manual("areas", "Areas").with(vec![
-                    Group::auto("job", "#job", RuleKind::Tag, "job").split(&[Project, Status]),
-                    routine().split(&[Project, Status]),
-                ]),
-                all(),
-                focus(),
-                unassigned(),
-            ],
-        }
-    }
-}
-
-impl Group {
-    fn auto(id: &str, title: &str, kind: RuleKind, value: &str) -> Self {
-        Self {
-            id: id.into(),
-            title: title.into(),
-            kind: GroupKind::Auto,
-            rule: Some(Rule {
-                kind,
-                value: value.into(),
-            }),
-            threads: Vec::new(),
-            splits: Vec::new(),
-            groups: Vec::new(),
-        }
-    }
-
-    fn manual(id: &str, title: &str) -> Self {
-        Self {
-            kind: GroupKind::Manual,
-            rule: None,
-            ..Self::auto(id, title, RuleKind::All, "")
-        }
-    }
-
-    fn with(self, groups: Vec<Group>) -> Self {
-        Self { groups, ..self }
-    }
-
-    fn split(self, splits: &[Dimension]) -> Self {
-        Self {
-            splits: splits.to_vec(),
-            ..self
-        }
+    /// The keybindings of the levels that the sidebar has.
+    pub fn active_keybindings(&self) -> Keybindings {
+        self.keybindings.active(self.preferences.levels)
     }
 }
 
@@ -257,16 +157,27 @@ mod tests {
         let path = directory.path().join("new/config.toml");
         assert_eq!(Config::load(&path).unwrap(), Config::default());
         assert!(!path.exists());
-        for template in Template::ALL {
-            let mut config = Config {
-                groups: template.groups(),
-                ..Config::default()
-            };
-            config.preferences.toggled_tiers = vec![2];
-            config.move_thread("t", Some("focus".into()));
-            config.save(&path).unwrap();
-            assert_eq!(Config::load(&path).unwrap(), config);
-        }
+        let mut config = Config {
+            folders: vec![Folder {
+                id: "a".into(),
+                title: "A".into(),
+                threads: vec!["t".into()],
+                folders: vec![Folder {
+                    id: "b".into(),
+                    title: "B".into(),
+                    threads: vec!["u".into()],
+                    folders: vec![],
+                }],
+            }],
+            ..Config::default()
+        };
+        config.preferences.levels = 3;
+        config.preferences.toggled_levels = vec![2];
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), config);
+        config.preferences.levels = 2;
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().folders, config.folders);
         let names = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(names, 1, "no temporary file is left");
     }
@@ -291,12 +202,16 @@ mod tests {
         let config = Config::parse("version = 1\n[preferences]\nshow-settled = true\n").unwrap();
         assert!(config.preferences.show_settled);
         assert_eq!(config.preferences.proxy_port, DEFAULT_PROXY_PORT);
+        assert_eq!(config.preferences.levels, 2);
+        assert!(config.folders.is_empty());
         assert_eq!(config.keybindings, default_keybindings());
         for text in [
             "",
             "version = 2",
             "version = 1\nunknown = 1",
-            "version = 1\n[[groups]]\nid = \"a\"\ntitle = \"\"\nkind = \"manual\"",
+            "version = 1\n[preferences]\nlevels = 1",
+            "version = 1\n[preferences]\nlevels = 9",
+            "version = 1\n[[folders]]\nid = \"a\"\ntitle = \"\"",
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }

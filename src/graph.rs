@@ -1,13 +1,14 @@
 //! The GraphQL API of the deck page.
 
-use crate::config::{Config, Template};
+use crate::config::Config;
+use crate::deck::random_hex;
 use crate::hosts::{Host, RemoteHostInput};
 use crate::keys::{
     KeyInput, KeyResolution, KeyStage, Keybindings, KeybindingsCheck, Os, Shortcuts, press,
 };
-use crate::shell::{Indicator, Project};
 use crate::stream::{EditError, Feed, Server};
-use crate::tree::{Group, GroupColumn};
+use crate::tree::model::Item;
+use crate::tree::{Change, Column};
 use async_graphql::{
     Context, EmptySubscription, Enum, Object, Request, Result, Schema, SimpleObject, Union,
 };
@@ -34,22 +35,6 @@ pub struct Connection {
 }
 
 #[derive(Debug, Clone, SimpleObject)]
-pub struct Thread {
-    pub id: String,
-    /// The host of the thread, which is a part of its route in T3 Code. Empty while the environment
-    /// of the primary host is unknown
-    pub environment_id: String,
-    /// The label of the host
-    pub host: String,
-    pub title: String,
-    pub indicator: Indicator,
-    pub pinned: bool,
-    pub settled: bool,
-    /// The manual group that lists the thread
-    pub group_id: Option<String>,
-}
-
-#[derive(Debug, Clone, SimpleObject)]
 pub struct DeckState {
     /// Grows with every change, so that a page can drop an older state that arrives late
     pub revision: u64,
@@ -61,13 +46,9 @@ pub struct DeckState {
     pub server: Option<Server>,
     /// The primary host, then the hosts that the embedded T3 Code is connected to, by label
     pub hosts: Vec<Host>,
-    /// Projects of several hosts with the same title appear once
-    pub projects: Vec<Project>,
-    /// The group columns, from tier 1
-    pub columns: Vec<GroupColumn>,
-    /// The thread column
-    pub threads: Vec<Thread>,
-    /// The active column, from 1. The thread column follows the last group column
+    /// One column for every level, from the highest one, which shows Root, down to level 1
+    pub columns: Vec<Column>,
+    /// The level of the active column
     pub focus: u32,
     pub shortcuts: Shortcuts,
     /// The settings in effect
@@ -104,14 +85,6 @@ pub struct Preset {
     pub keybindings: Keybindings,
 }
 
-#[derive(SimpleObject)]
-pub struct TemplateInfo {
-    pub id: Template,
-    pub title: &'static str,
-    pub description: &'static str,
-    pub groups: Vec<Group>,
-}
-
 fn feed<'a>(context: &Context<'a>) -> Result<&'a Arc<Feed>> {
     context.data::<Arc<Feed>>()
 }
@@ -142,27 +115,8 @@ impl Query {
         presets.collect()
     }
 
-    /// Trees to start from
-    async fn templates(&self) -> Vec<TemplateInfo> {
-        let templates = Template::ALL.into_iter().map(|template| TemplateInfo {
-            id: template,
-            title: template.title(),
-            description: template.description(),
-            groups: template.groups(),
-        });
-        templates.collect()
-    }
-
     async fn check_keybindings(&self, keybindings: Keybindings) -> KeybindingsCheck {
         keybindings.check()
-    }
-
-    /// Why the groups cannot be stored
-    async fn check_groups(&self, mut groups: Vec<Group>) -> Option<String> {
-        for group in &mut groups {
-            group.normalize();
-        }
-        crate::tree::problem(&groups)
     }
 
     /// What a key would do, without doing it. Invalid keybindings give nothing
@@ -199,28 +153,94 @@ impl Mutation {
             .map_err(|problems| problems.join(" ").into())
     }
 
-    /// Selects a group, or makes the thread column active for a thread in it when the tier is 0
-    async fn select_item(&self, context: &Context<'_>, tier: u32, id: String) -> Result<DeckState> {
-        Ok(feed(context)?.select(tier, &id))
+    /// Selects a folder of a column, which opens it in the column on the right
+    async fn select_folder(
+        &self,
+        context: &Context<'_>,
+        level: u32,
+        folder_id: String,
+    ) -> Result<DeckState> {
+        Ok(feed(context)?.choose(level, Item::Folder { id: folder_id }))
     }
 
-    /// Moves a thread to a manual group, or out of every manual group without one
+    /// Makes the column of a thread active, after the page opened the thread
+    async fn open_thread(
+        &self,
+        context: &Context<'_>,
+        level: u32,
+        thread_id: String,
+    ) -> Result<DeckState> {
+        Ok(feed(context)?.choose(level, Item::Thread { id: thread_id }))
+    }
+
+    /// Creates a folder at the end of a folder, or of Root without one, and selects it
+    async fn create_folder(
+        &self,
+        context: &Context<'_>,
+        parent_id: Option<String>,
+        title: String,
+    ) -> Result<DeckState> {
+        let id = random_hex::<6>()?;
+        let create = Change::Create {
+            parent: parent_id,
+            id,
+            title,
+        };
+        Ok(feed(context)?.change(create)?)
+    }
+
+    async fn rename_folder(
+        &self,
+        context: &Context<'_>,
+        id: String,
+        title: String,
+    ) -> Result<DeckState> {
+        Ok(feed(context)?.change(Change::Rename { id, title })?)
+    }
+
+    /// Deletes a folder. The folders and threads in it move to the directory above
+    async fn delete_folder(&self, context: &Context<'_>, id: String) -> Result<DeckState> {
+        Ok(feed(context)?.change(Change::Delete { id })?)
+    }
+
+    /// Moves a folder with everything in it to the end of a folder, or of Root without a target
+    async fn move_folder(
+        &self,
+        context: &Context<'_>,
+        id: String,
+        target_parent_id: Option<String>,
+    ) -> Result<DeckState> {
+        let target = target_parent_id;
+        Ok(feed(context)?.change(Change::Move { id, target })?)
+    }
+
+    /// Moves a folder one place in its directory. The first and the last place are the ends
+    async fn reorder_folder(
+        &self,
+        context: &Context<'_>,
+        id: String,
+        #[graphql(desc = "-1 for up, 1 for down")] direction: i32,
+    ) -> Result<DeckState> {
+        let down = match direction {
+            -1 => false,
+            1 => true,
+            _ => return Err("The direction is -1 for up or 1 for down.".into()),
+        };
+        Ok(feed(context)?.change(Change::Reorder { id, down })?)
+    }
+
+    /// Moves a thread to a folder, or to Root without a target
     async fn move_thread(
         &self,
         context: &Context<'_>,
         thread_id: String,
-        group_id: Option<String>,
+        target_folder_id: Option<String>,
     ) -> Result<DeckState> {
-        let edited = feed(context)?.edit(|config| {
-            if let Some(id) = &group_id
-                && !crate::tree::is_manual(&config.groups, id)
-            {
-                return Err(vec![format!("{id} is not a manual group.")]);
-            }
-            config.move_thread(&thread_id, group_id.clone());
-            Ok(())
-        });
-        Ok(edited?)
+        let file = Change::File {
+            thread: thread_id,
+            target: target_folder_id,
+        };
+        Ok(feed(context)?.change(file)?)
     }
 
     /// Replaces the hosts that the embedded T3 Code is connected to besides the primary one
@@ -247,22 +267,6 @@ impl Mutation {
             .collect();
         feed(context)?.apply_remote_items(&environment_id, items);
         Ok(true)
-    }
-
-    async fn save_groups(&self, context: &Context<'_>, groups: Vec<Group>) -> Result<SaveResult> {
-        saved(feed(context)?.edit(|config| {
-            config.groups = groups;
-            Ok(())
-        }))
-    }
-
-    /// Replaces the tree, with its manual assignments
-    async fn apply_template(&self, context: &Context<'_>, template: Template) -> Result<DeckState> {
-        let edited = feed(context)?.edit(|config| {
-            config.groups = template.groups();
-            Ok(())
-        });
-        Ok(edited?)
     }
 
     async fn save_keybindings(

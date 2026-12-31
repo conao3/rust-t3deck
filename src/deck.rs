@@ -54,10 +54,10 @@ pub fn url(origin: &str) -> String {
     format!("{origin}{}", path!("/"))
 }
 
-/// 256 random bits of the operating system in hexadecimal digits.
-pub fn random_token() -> Result<String, String> {
-    let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(|e| format!("cannot create a random token: {e}"))?;
+/// Random bytes of the operating system in hexadecimal digits.
+pub fn random_hex<const BYTES: usize>() -> Result<String, String> {
+    let mut bytes = [0; BYTES];
+    getrandom::fill(&mut bytes).map_err(|e| format!("cannot get random bytes: {e}"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 

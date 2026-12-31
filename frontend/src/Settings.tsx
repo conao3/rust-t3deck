@@ -1,15 +1,15 @@
 import { useQuery } from "@tanstack/react-query"
 import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { api, RejectedError, type DeckState, type Keybindings, type KeyResolution } from "./api.ts"
-import { MAX_TIERS } from "./groups.ts"
+import { MAX_LEVELS, MIN_LEVELS } from "./folders.ts"
 import type { KeyInput, KeyStage } from "./interceptor.js"
 import { ActionButton, Choice, DialogFrame, Problems, TextInput, Toggle } from "./ui.tsx"
 
 const OS_NAMES = { LINUX: "Linux", MACOS: "macOS", WINDOWS: "Windows" }
 
 const MODIFIERS = [
-  "M-",
   "C-",
+  "M-",
   "C-M-",
   "S-",
   "s-",
@@ -27,7 +27,7 @@ const MODIFIERS = [
 
 const NAMES: Record<string, string> = { C: "Ctrl", M: "Alt", S: "Shift", s: "Super" }
 
-/** The select needs an id, and the stored value of a tier without modifiers is empty. */
+/** The select needs an id, and the stored value of a level without modifiers is empty. */
 const PREFIX_ONLY = "prefix"
 
 const MODIFIER_OPTIONS = [
@@ -50,7 +50,12 @@ const CHORDS = [
   ["child", "Column to the right"],
 ] as const
 
-const IDLE: KeyStage = { awaiting: "IDLE", tier: 0 }
+const LEVEL_OPTIONS = Array.from({ length: MAX_LEVELS - MIN_LEVELS + 1 }, (_, index) => {
+  const id = String(MIN_LEVELS + index)
+  return { id, label: `${id} levels` }
+})
+
+const IDLE: KeyStage = { awaiting: "IDLE", level: 0 }
 
 const FLAGS = [
   ["ctrl", "ctrl"],
@@ -180,9 +185,15 @@ function Editor(props: {
   const [port, setPort] = useState(String(preferences.proxyPort))
   const [failures, setFailures] = useState<string[]>([])
   const presets = useQuery({ queryKey: ["presets"], queryFn: api.presets })
+  const levels = Array.from(
+    { length: preferences.levels },
+    (_, index) => keybindings.levels[index] ?? "",
+  )
+  // Levels without a column keep their modifiers, which take no part in conflicts.
+  const active = { ...keybindings, levels }
   const check = useQuery({
-    queryKey: ["check-keybindings", keybindings],
-    queryFn: () => api.checkKeybindings(keybindings),
+    queryKey: ["check-keybindings", active],
+    queryFn: () => api.checkKeybindings(active),
     placeholderData: (previous) => previous,
     gcTime: 0,
   })
@@ -194,16 +205,20 @@ function Editor(props: {
     ),
     ...(proxyPort <= 65535 ? [] : ["The port is a number from 0 to 65535."]),
   ]
-  const tiers = Array.from(
-    { length: Math.max(5, keybindings.tiers.length) },
-    (_, index) => keybindings.tiers[index] ?? "",
-  )
-  const setTier = (index: number, modifiers: string) =>
-    setKeybindings({ ...keybindings, tiers: tiers.with(index, modifiers) })
+  const setLevel = (index: number, modifiers: string) =>
+    setKeybindings({
+      ...keybindings,
+      levels: [...levels.with(index, modifiers), ...keybindings.levels.slice(levels.length)],
+    })
   const save = async () => {
+    const saves = [
+      () => api.saveKeybindings(keybindings),
+      () => api.savePreferences({ ...preferences, proxyPort }),
+    ]
+    // Each request is checked alone, and only the keybindings of the stored levels must not conflict.
+    if (preferences.levels < props.state.config.preferences.levels) saves.reverse()
     try {
-      await api.saveKeybindings(keybindings)
-      props.onSaved(await api.savePreferences({ ...preferences, proxyPort }))
+      for (const send of saves) props.onSaved(await send())
       props.onClose()
     } catch (error) {
       setFailures(
@@ -236,6 +251,23 @@ function Editor(props: {
       }
     >
       <div className="flex flex-col gap-5">
+        <section className="flex flex-col gap-2">
+          <h3 className="font-semibold">Levels</h3>
+          <div className="w-40">
+            <Choice
+              label="Columns of the sidebar"
+              value={String(preferences.levels)}
+              options={LEVEL_OPTIONS}
+              onChange={(id) => setPreferences({ ...preferences, levels: Number(id) })}
+            />
+          </div>
+          <p className="text-xs text-muted">
+            Level 1 is the column on the right, and level 2 is the next one to its left. More levels
+            add columns on the left, so the lower levels keep their keys. The column on the far left
+            shows Root, and every other one shows the folder that is selected on its left. With
+            fewer levels, deeper folders stay stored.
+          </p>
+        </section>
         <section className="flex flex-col gap-3">
           <h3 className="font-semibold">Keybindings</h3>
           <div className="flex flex-wrap items-center gap-2">
@@ -256,32 +288,18 @@ function Editor(props: {
             ))}
           </ul>
           <div className="grid grid-cols-3 gap-3">
-            {tiers.map((modifiers, index) => {
-              const label = `Tier ${index + 1} + 1..9`
+            {levels.map((modifiers, index) => {
+              const label = `Level ${index + 1} + 1..9`
               return (
                 <ModifierChoice
                   key={label}
                   label={label}
                   value={modifiers}
-                  onChange={(next) => setTier(index, next)}
+                  onChange={(next) => setLevel(index, next)}
                 />
               )
             })}
-            <ModifierChoice
-              label="Threads + 1..9"
-              value={keybindings.leaf}
-              onChange={(leaf) => setKeybindings({ ...keybindings, leaf })}
-            />
           </div>
-          {tiers.length < MAX_TIERS && (
-            <span>
-              <ActionButton
-                onPress={() => setKeybindings({ ...keybindings, tiers: [...tiers, ""] })}
-              >
-                Add tier {tiers.length + 1}
-              </ActionButton>
-            </span>
-          )}
           <div className="grid grid-cols-3 gap-3">
             {CHORDS.map(([name, label]) => (
               <TextInput
@@ -294,29 +312,30 @@ function Editor(props: {
             ))}
           </div>
           <p className="text-xs text-muted">
-            After the prefix chord, press the number of a tier (0 for threads) and then a slot.
-            Escape cancels. An empty chord is off.
+            A slot is the place of an entry in its column: the folders first, then the threads.
+            After the prefix chord, press the number of a level and then a slot. Escape cancels. An
+            empty chord is off.
           </p>
         </section>
-        <KeyTester keybindings={keybindings} listen={props.listen} />
+        <KeyTester keybindings={active} listen={props.listen} />
         <section className="flex flex-col items-start gap-3">
-          <h3 className="font-semibold">Sidebar</h3>
+          <h3 className="font-semibold">Preferences</h3>
           <Toggle
             label="Show settled threads"
             isSelected={preferences.showSettled}
             onChange={(showSettled) => setPreferences({ ...preferences, showSettled })}
           />
           <Toggle
-            label="Compact ancestor rails"
+            label="Compact outer rails (level 3 and up)"
             isSelected={preferences.compactRails}
             onChange={(compactRails) =>
               // The exceptions belong to the previous mode.
-              setPreferences({ ...preferences, compactRails, toggledTiers: [] })
+              setPreferences({ ...preferences, compactRails, toggledLevels: [] })
             }
           />
           <TextInput
             numeric
-            label="Port of t3deck and the embedded T3 Code, from the next start (0: any free port)"
+            label="Preferred port of t3deck and the embedded T3 Code, from the next start (0: any free port)"
             value={port}
             onChange={setPort}
           />

@@ -3,37 +3,16 @@ import type { KeyInput, KeyStage } from "./interceptor.js"
 
 export type Indicator = "INPUT" | "WORKING" | "FAILED" | "DONE" | "IDLE"
 
-export type RuleKind =
-  | "ALL"
-  | "UNASSIGNED"
-  | "TAG"
-  | "TITLE"
-  | "PROJECT"
-  | "HOST"
-  | "STATUS"
-  | "PINNED"
-  | "SETTLED"
-
-export type Dimension = "PROJECT" | "HOST" | "STATUS"
-
-export type Group = {
-  id: string
-  title: string
-  kind: "AUTO" | "MANUAL"
-  rule: { kind: RuleKind; value: string } | null
-  threads: string[]
-  splits: Dimension[]
-  /** The API leaves this out in the last tier. */
-  groups?: Group[]
-}
+/** A folder with the folders in it. The API leaves them out at the greatest depth. */
+export type Folder = { id: string; title: string; folders?: Folder[] }
 
 export type Os = "LINUX" | "MACOS" | "WINDOWS"
 
 /** Emacs notation. An empty text means that only the prefix chord reaches the command. */
 export type Keybindings = {
   os: Os
-  tiers: string[]
-  leaf: string
+  /** From level 1 */
+  levels: string[]
   prefix: string
   next: string
   previous: string
@@ -42,9 +21,10 @@ export type Keybindings = {
 }
 
 export type Preferences = {
+  levels: number
   showSettled: boolean
   compactRails: boolean
-  toggledTiers: number[]
+  toggledLevels: number[]
   proxyPort: number
 }
 
@@ -63,15 +43,30 @@ export type Thread = {
   indicator: Indicator
   pinned: boolean
   settled: boolean
-  groupId: string | null
+  /** Null in Root */
+  folderId: string | null
 }
 
-export type GroupColumn = {
-  tier: number
-  title: string | null
-  /** Counts from 1 */
-  selected: number | null
-  groups: { id: string; title: string; generated: boolean; count: number }[]
+export type FolderItem = {
+  id: string
+  title: string
+  /** Folders and shown threads directly in it */
+  itemCount: number
+  folderCount: number
+  threadCount: number
+}
+
+/** A directory of the sidebar, or an empty place while no folder is selected on its left. */
+export type Column = {
+  /** Level 1 is on the right. */
+  level: number
+  isOpen: boolean
+  /** Null means Root in an open column. */
+  directoryId: string | null
+  title: string
+  selectedFolderId: string | null
+  folders: FolderItem[]
+  threads: Thread[]
 }
 
 export type DeckState = {
@@ -82,13 +77,12 @@ export type DeckState = {
   connection: { status: "CONNECTING" | "LIVE" | "ERROR"; message: string | null }
   server: { url: string; environmentId: string | null; label: string | null } | null
   hosts: Host[]
-  projects: { id: string; title: string }[]
-  columns: GroupColumn[]
-  threads: Thread[]
-  /** The active column from 1. The thread column follows the last group column. */
+  /** From the highest level, which shows Root, down to level 1 */
+  columns: Column[]
+  /** The level of the active column */
   focus: number
   shortcuts: { digits: string[]; prefix: string | null; moves: string[] }
-  config: { preferences: Preferences; keybindings: Keybindings; groups: Group[] }
+  config: { preferences: Preferences; keybindings: Keybindings; folders: Folder[] }
 }
 
 export type KeyResolution = {
@@ -99,13 +93,6 @@ export type KeyResolution = {
 }
 
 export type Preset = { os: Os; notes: string[]; keybindings: Keybindings }
-
-export type Template = {
-  id: "DEFAULT" | "WORKSPACE" | "DEEP"
-  title: string
-  description: string
-  groups: Group[]
-}
 
 export type KeybindingsCheck = {
   problems: string[]
@@ -161,12 +148,9 @@ function accepted(result: SaveResult): DeckState {
 export const api = {
   state: async () => (await run<{ state: DeckState }>("State")).state,
   presets: async () => (await run<{ presets: Preset[] }>("Presets")).presets,
-  templates: async () => (await run<{ templates: Template[] }>("Templates")).templates,
   checkKeybindings: async (keybindings: Keybindings) =>
     (await run<{ checkKeybindings: KeybindingsCheck }>("CheckKeybindings", { keybindings }))
       .checkKeybindings,
-  checkGroups: async (groups: Group[]) =>
-    (await run<{ checkGroups: string | null }>("CheckGroups", { groups })).checkGroups,
   resolveKey: async (stage: KeyStage, key: KeyInput, keybindings: Keybindings) =>
     (await run<{ resolveKey: KeyResolution | null }>("ResolveKey", { stage, key, keybindings }))
       .resolveKey,
@@ -181,10 +165,23 @@ export const api = {
         }
       }>("PressKey", { stage, key, openThread })
     ).pressKey,
-  selectItem: async (tier: number, id: string) =>
-    (await run<{ selectItem: DeckState }>("SelectItem", { tier, id })).selectItem,
-  moveThread: async (threadId: string, groupId: string | null) =>
-    (await run<{ moveThread: DeckState }>("MoveThread", { threadId, groupId })).moveThread,
+  selectFolder: async (level: number, folderId: string) =>
+    (await run<{ selectFolder: DeckState }>("SelectFolder", { level, folderId })).selectFolder,
+  openThread: async (level: number, threadId: string) =>
+    (await run<{ openThread: DeckState }>("OpenThread", { level, threadId })).openThread,
+  /** A directory is a folder, or Root for null. */
+  createFolder: async (parentId: string | null, title: string) =>
+    (await run<{ createFolder: DeckState }>("CreateFolder", { parentId, title })).createFolder,
+  renameFolder: async (id: string, title: string) =>
+    (await run<{ renameFolder: DeckState }>("RenameFolder", { id, title })).renameFolder,
+  deleteFolder: async (id: string) =>
+    (await run<{ deleteFolder: DeckState }>("DeleteFolder", { id })).deleteFolder,
+  moveFolder: async (id: string, targetParentId: string | null) =>
+    (await run<{ moveFolder: DeckState }>("MoveFolder", { id, targetParentId })).moveFolder,
+  reorderFolder: async (id: string, direction: -1 | 1) =>
+    (await run<{ reorderFolder: DeckState }>("ReorderFolder", { id, direction })).reorderFolder,
+  moveThread: async (threadId: string, targetFolderId: string | null) =>
+    (await run<{ moveThread: DeckState }>("MoveThread", { threadId, targetFolderId })).moveThread,
   /** The live state brings the result of these two. */
   syncRemoteHosts: async (hosts: RemoteHost[]) => {
     await run("SyncRemoteHosts", { hosts })
@@ -192,8 +189,6 @@ export const api = {
   applyRemoteHostItems: async (environmentId: string, itemsJson: string[]) => {
     await run("ApplyRemoteHostItems", { environmentId, itemsJson })
   },
-  saveGroups: async (groups: Group[]) =>
-    accepted((await run<{ saveGroups: SaveResult }>("SaveGroups", { groups })).saveGroups),
   saveKeybindings: async (keybindings: Keybindings) =>
     accepted(
       (await run<{ saveKeybindings: SaveResult }>("SaveKeybindings", { keybindings }))

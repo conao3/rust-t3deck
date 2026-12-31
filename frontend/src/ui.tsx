@@ -34,7 +34,6 @@ export function IconButton({ label, ...props }: ButtonProps & { label: string })
 const TONES = {
   plain: "border border-line data-[hovered]:bg-line",
   primary: "bg-tier font-medium text-ground data-[hovered]:brightness-110",
-  danger: "border border-alert/60 text-alert data-[hovered]:bg-alert/15",
 }
 
 export function ActionButton({

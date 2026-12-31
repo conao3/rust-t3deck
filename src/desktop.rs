@@ -13,6 +13,8 @@ pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
                 .title("t3deck")
                 .inner_size(1440.0, 900.0)
+                // The handler of Tauri takes the drag events that the page needs to move its rows.
+                .disable_drag_drop_handler()
                 .build()?;
             Ok(())
         })

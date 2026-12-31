@@ -1,35 +1,10 @@
-//! The projects and threads of a host, reduced to what the sidebar shows.
+//! The threads of a host, reduced to what the sidebar shows.
 
-use async_graphql::{Enum, SimpleObject};
+use async_graphql::Enum;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use t3wire::resume::model::{self as resume, Action, Cursor, Frame};
-
-#[derive(Debug, Clone, PartialEq, Eq, SimpleObject, Deserialize)]
-pub struct Project {
-    pub id: String,
-    pub title: String,
-    /// The host of the project, set when the hosts are merged
-    #[graphql(skip)]
-    #[serde(skip)]
-    pub environment_id: String,
-    #[graphql(skip)]
-    #[serde(default, rename = "archivedAt")]
-    archived_at: Option<String>,
-}
-
-#[cfg(test)]
-impl Project {
-    pub fn new(environment_id: &str, id: &str, title: &str) -> Self {
-        Self {
-            id: id.into(),
-            title: title.into(),
-            environment_id: environment_id.into(),
-            archived_at: None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 pub enum Indicator {
@@ -55,7 +30,6 @@ struct Lineage {
 #[serde(rename_all = "camelCase")]
 struct Thread {
     id: String,
-    project_id: String,
     title: String,
     status: String,
     #[serde(default)]
@@ -120,7 +94,6 @@ pub struct ThreadRow {
     /// The host of the thread and its label, set when the hosts are merged
     pub environment_id: String,
     pub host: String,
-    pub project_id: String,
     pub title: String,
     pub indicator: Indicator,
     pub pinned: bool,
@@ -140,7 +113,6 @@ pub fn sort(threads: &mut [ThreadRow]) {
 
 /// The state of `orchestration.subscribeShell` on one connection.
 pub struct Shell {
-    projects: Vec<Project>,
     threads: HashMap<String, Thread>,
     cursor: Cursor,
 }
@@ -148,7 +120,6 @@ pub struct Shell {
 impl Default for Shell {
     fn default() -> Self {
         Self {
-            projects: Vec::new(),
             threads: HashMap::new(),
             cursor: resume::start(None),
         }
@@ -180,15 +151,13 @@ impl Shell {
             let Some(sequence) = item["snapshot"]["snapshotSequence"].as_u64() else {
                 return;
             };
-            // This key marks a refresh of the repository identities. It carries no threads and only
-            // the projects of the refreshed roots, and the sidebar shows no identities.
+            // This key marks a refresh of the repository identities, which carries no threads.
             let frame = if item.get("resolvedRepositoryIdentityRoots").is_some() {
                 Frame::EnrichmentSnapshot { sequence }
             } else {
                 Frame::NormalSnapshot { sequence }
             };
             if self.receive(frame) == Action::Reset {
-                self.projects = list(&mut item["snapshot"]["projects"]);
                 self.threads = list::<Thread>(&mut item["snapshot"]["threads"])
                     .into_iter()
                     .map(|thread| (thread.id.clone(), thread))
@@ -203,22 +172,6 @@ impl Shell {
             return;
         }
         match kind.as_str() {
-            "project.updated" => {
-                if let Ok(project) = serde_json::from_value::<Project>(item["project"].take()) {
-                    match self
-                        .projects
-                        .iter_mut()
-                        .find(|known| known.id == project.id)
-                    {
-                        Some(known) => *known = project,
-                        None => self.projects.push(project),
-                    }
-                }
-            }
-            "project.removed" => {
-                self.projects
-                    .retain(|project| item["projectId"] != project.id.as_str());
-            }
             "thread.updated" => {
                 let archived = item["location"] == "archive";
                 if let Ok(thread) = serde_json::from_value::<Thread>(item["thread"].take()) {
@@ -239,14 +192,6 @@ impl Shell {
         }
     }
 
-    pub fn projects(&self) -> Vec<Project> {
-        self.projects
-            .iter()
-            .filter(|project| project.archived_at.is_none())
-            .cloned()
-            .collect()
-    }
-
     pub fn threads(&self, show_settled: bool) -> Vec<ThreadRow> {
         let shown = |thread: &&Thread| thread.is_listed() && (show_settled || !thread.is_settled());
         let threads = self.threads.values().filter(shown);
@@ -255,7 +200,6 @@ impl Shell {
                 id: thread.id.clone(),
                 environment_id: String::new(),
                 host: String::new(),
-                project_id: thread.project_id.clone(),
                 title: thread.title.clone(),
                 indicator: thread.indicator(),
                 pinned: thread.pinned_at.is_some(),
@@ -279,7 +223,7 @@ mod tests {
 
     fn thread(id: &str, at: &str, extra: Value) -> Value {
         let mut thread = json!({
-            "id": id, "projectId": "p", "title": id, "status": "completed",
+            "id": id, "title": id, "status": "completed",
             "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": id},
             "updatedAt": at, "latestUserMessageAt": at,
         });
@@ -292,7 +236,6 @@ mod tests {
     fn snapshot(sequence: u64, threads: Value) -> Value {
         json!({"kind": "snapshot", "snapshot": {
             "snapshotSequence": sequence, "threads": threads, "archivedThreads": [],
-            "projects": [{"id": "p", "title": "Project", "archivedAt": null}],
         }})
     }
 
@@ -316,26 +259,21 @@ mod tests {
             ]),
         ));
         assert_eq!(ids(&shell), ["pinned", "new", "old"]);
-        assert_eq!(shell.projects()[0].title, "Project");
         let settled = &shell.threads(true)[1];
         assert_eq!((settled.id.as_str(), settled.settled), ("settled", true));
     }
 
     #[test]
-    fn an_enrichment_snapshot_keeps_the_projects_and_threads() {
+    fn an_enrichment_snapshot_keeps_the_threads() {
         let mut shell = Shell::default();
-        let mut first = snapshot(
+        shell.apply(snapshot(
             5,
             json!([thread("a", "2026-01-01T00:00:00.000Z", json!({}))]),
-        );
-        first["snapshot"]["projects"] =
-            json!([{"id": "p", "title": "Project"}, {"id": "q", "title": "Other"}]);
-        shell.apply(first);
+        ));
         let mut enrichment = snapshot(5, json!([]));
         enrichment["resolvedRepositoryIdentityRoots"] = json!(["/p"]);
         shell.apply(enrichment);
         assert_eq!(ids(&shell), ["a"]);
-        assert_eq!(shell.projects().len(), 2);
     }
 
     #[test]

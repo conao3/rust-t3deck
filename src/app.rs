@@ -114,7 +114,7 @@ pub async fn start(options: Options) -> Result<Running, Box<dyn std::error::Erro
         feed: feed.clone(),
         schema: schema.clone(),
         origin: origin.clone(),
-        token: deck::random_token()?,
+        token: deck::random_hex::<32>()?,
     };
     // The proxy takes every path that the deck leaves.
     let router = deck.router().merge(proxy.router());

@@ -1,4 +1,5 @@
-export type KeyStage = { awaiting: "IDLE" | "TIER" | "SLOT"; tier: number }
+/** `level` is 0 until a prefix sequence names one. */
+export type KeyStage = { awaiting: "IDLE" | "LEVEL" | "SLOT"; level: number }
 
 /** The `KeyInput` of the GraphQL API. */
 export type KeyInput = {

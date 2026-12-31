@@ -1,13 +1,48 @@
 enum Awaiting {
 	IDLE
-	TIER
+	LEVEL
 	SLOT
+}
+
+"""
+A column of the sidebar: one directory, or nothing while no folder is selected on its left.
+"""
+type Column {
+	"""
+	From the number of levels on the left down to 1 on the right
+	"""
+	level: Int!
+	"""
+	Whether the column shows a directory
+	"""
+	isOpen: Boolean!
+	"""
+	The folder that an open column shows. Null means Root in an open column, and nothing in a closed
+	one
+	"""
+	directoryId: String
+	"""
+	`Root`, the title of the folder, or the name of the level in a closed column
+	"""
+	title: String!
+	"""
+	The folder that the column on the right shows
+	"""
+	selectedFolderId: String
+	"""
+	Slots count the folders first and then the threads
+	"""
+	folders: [FolderItem!]!
+	threads: [Thread!]!
 }
 
 type Config {
 	preferences: Preferences!
 	keybindings: Keybindings!
-	groups: [Group!]!
+	"""
+	The folders in Root. Threads that are in no folder are in Root
+	"""
+	folders: [Folder!]!
 }
 
 """
@@ -42,19 +77,11 @@ type DeckState {
 	"""
 	hosts: [Host!]!
 	"""
-	Projects of several hosts with the same title appear once
+	One column for every level, from the highest one, which shows Root, down to level 1
 	"""
-	projects: [Project!]!
+	columns: [Column!]!
 	"""
-	The group columns, from tier 1
-	"""
-	columns: [GroupColumn!]!
-	"""
-	The thread column
-	"""
-	threads: [Thread!]!
-	"""
-	The active column, from 1. The thread column follows the last group column
+	The level of the active column
 	"""
 	focus: Int!
 	shortcuts: Shortcuts!
@@ -64,91 +91,34 @@ type DeckState {
 	config: Config!
 }
 
-enum Dimension {
-	PROJECT
-	HOST
-	STATUS
-}
-
 """
-A stored group with the groups below it.
+A stored folder with the folders in it.
 """
-type Group {
+type Folder {
 	id: String!
 	title: String!
-	kind: GroupKind!
-	rule: Rule
 	"""
-	Ids of the threads of a manual group
+	Ids of the threads that the user put here. A thread of a host that is away stays listed
 	"""
 	threads: [String!]!
-	"""
-	Tiers of generated groups below this one, from the top
-	"""
-	splits: [Dimension!]!
-	groups: [Group!]!
-}
-
-type GroupColumn {
-	"""
-	Counts from 1
-	"""
-	tier: Int!
-	"""
-	The group that this column belongs to
-	"""
-	title: String
-	"""
-	The slot of the selected group, from 1
-	"""
-	selected: Int
-	groups: [GroupItem!]!
+	folders: [Folder!]!
 }
 
 """
-A stored group with the groups below it.
+A folder in a column.
 """
-input GroupInput {
-	id: String!
-	title: String!
-	kind: GroupKind!
-	rule: RuleInput
-	"""
-	Ids of the threads of a manual group
-	"""
-	threads: [String!]! = []
-	"""
-	Tiers of generated groups below this one, from the top
-	"""
-	splits: [Dimension!]! = []
-	groups: [GroupInput!]! = []
-}
-
-"""
-A group in a column.
-"""
-type GroupItem {
+type FolderItem {
 	id: String!
 	title: String!
 	"""
-	Generated groups exist only while threads need them, and cannot be edited
+	The folders and threads directly in it
 	"""
-	generated: Boolean!
+	itemCount: Int!
+	folderCount: Int!
 	"""
-	The number of threads
+	Shown threads only, without those of hosts that are away
 	"""
-	count: Int!
-}
-
-enum GroupKind {
-	"""
-	Shows the threads that match a rule
-	"""
-	AUTO
-	"""
-	Shows the threads that the user put there
-	"""
-	MANUAL
+	threadCount: Int!
 }
 
 """
@@ -157,7 +127,7 @@ A host whose threads the deck shows.
 type Host {
 	environmentId: String!
 	"""
-	What host rules compare and host groups are named after. Every host has its own
+	Every host has its own
 	"""
 	label: String!
 	"""
@@ -223,19 +193,19 @@ type KeyResolution {
 }
 
 """
-How far a prefix sequence is. `tier` counts from 1, and 0 stands for the thread column.
+How far a prefix sequence is. `level` is 0 until the sequence names one.
 """
 type KeyStage {
 	awaiting: Awaiting!
-	tier: Int!
+	level: Int!
 }
 
 """
-How far a prefix sequence is. `tier` counts from 1, and 0 stands for the thread column.
+How far a prefix sequence is. `level` is 0 until the sequence names one.
 """
 input KeyStageInput {
 	awaiting: Awaiting!
-	tier: Int!
+	level: Int!
 }
 
 """
@@ -247,13 +217,10 @@ type Keybindings {
 	"""
 	os: Os!
 	"""
-	Modifiers of the group columns, from tier 1
+	Modifiers of the levels, from level 1. Those above the levels of the sidebar are kept, but do
+	nothing
 	"""
-	tiers: [String!]!
-	"""
-	Modifiers of the thread column
-	"""
-	leaf: String!
+	levels: [String!]!
 	prefix: String!
 	next: String!
 	previous: String!
@@ -278,13 +245,10 @@ input KeybindingsInput {
 	"""
 	os: Os!
 	"""
-	Modifiers of the group columns, from tier 1
+	Modifiers of the levels, from level 1. Those above the levels of the sidebar are kept, but do
+	nothing
 	"""
-	tiers: [String!]!
-	"""
-	Modifiers of the thread column
-	"""
-	leaf: String!
+	levels: [String!]!
 	prefix: String!
 	next: String!
 	previous: String!
@@ -303,13 +267,39 @@ type Mutation {
 		openThread: String
 	): PressedKey!
 	"""
-	Selects a group, or makes the thread column active for a thread in it when the tier is 0
+	Selects a folder of a column, which opens it in the column on the right
 	"""
-	selectItem(tier: Int!, id: String!): DeckState!
+	selectFolder(level: Int!, folderId: String!): DeckState!
 	"""
-	Moves a thread to a manual group, or out of every manual group without one
+	Makes the column of a thread active, after the page opened the thread
 	"""
-	moveThread(threadId: String!, groupId: String): DeckState!
+	openThread(level: Int!, threadId: String!): DeckState!
+	"""
+	Creates a folder at the end of a folder, or of Root without one, and selects it
+	"""
+	createFolder(parentId: String, title: String!): DeckState!
+	renameFolder(id: String!, title: String!): DeckState!
+	"""
+	Deletes a folder. The folders and threads in it move to the directory above
+	"""
+	deleteFolder(id: String!): DeckState!
+	"""
+	Moves a folder with everything in it to the end of a folder, or of Root without a target
+	"""
+	moveFolder(id: String!, targetParentId: String): DeckState!
+	"""
+	Moves a folder one place in its directory. The first and the last place are the ends
+	"""
+	reorderFolder(		id: String!,
+		"""
+		-1 for up, 1 for down
+		"""
+		direction: Int!
+	): DeckState!
+	"""
+	Moves a thread to a folder, or to Root without a target
+	"""
+	moveThread(threadId: String!, targetFolderId: String): DeckState!
 	"""
 	Replaces the hosts that the embedded T3 Code is connected to besides the primary one
 	"""
@@ -324,11 +314,6 @@ type Mutation {
 		"""
 		itemsJson: [String!]!
 	): Boolean!
-	saveGroups(groups: [GroupInput!]!): SaveResult!
-	"""
-	Replaces the tree, with its manual assignments
-	"""
-	applyTemplate(template: Template!): DeckState!
 	saveKeybindings(keybindings: KeybindingsInput!): SaveResult!
 	savePreferences(preferences: PreferencesInput!): DeckState!
 }
@@ -340,15 +325,19 @@ enum Os {
 }
 
 type Preferences {
+	"""
+	The number of columns, from 2 to 8. Folders below the last one stay stored
+	"""
+	levels: Int!
 	showSettled: Boolean!
 	"""
-	Shrink every group column except the last one
+	Shrink the columns from level 3 up
 	"""
 	compactRails: Boolean!
 	"""
-	Tiers whose width is the opposite of what `compactRails` asks for
+	Levels whose width is the opposite of what `compactRails` asks for
 	"""
-	toggledTiers: [Int!]!
+	toggledLevels: [Int!]!
 	"""
 	The first choice for the port of the deck and the embedded T3 Code, used from the next start
 	"""
@@ -356,15 +345,19 @@ type Preferences {
 }
 
 input PreferencesInput {
+	"""
+	The number of columns, from 2 to 8. Folders below the last one stay stored
+	"""
+	levels: Int!
 	showSettled: Boolean!
 	"""
-	Shrink every group column except the last one
+	Shrink the columns from level 3 up
 	"""
 	compactRails: Boolean!
 	"""
-	Tiers whose width is the opposite of what `compactRails` asks for
+	Levels whose width is the opposite of what `compactRails` asks for
 	"""
-	toggledTiers: [Int!]!
+	toggledLevels: [Int!]!
 	"""
 	The first choice for the port of the deck and the embedded T3 Code, used from the next start
 	"""
@@ -393,26 +386,13 @@ type PressedKey {
 	state: DeckState!
 }
 
-type Project {
-	id: String!
-	title: String!
-}
-
 type Query {
 	state: DeckState!
 	"""
 	Keybindings to start from
 	"""
 	presets: [Preset!]!
-	"""
-	Trees to start from
-	"""
-	templates: [TemplateInfo!]!
 	checkKeybindings(keybindings: KeybindingsInput!): KeybindingsCheck!
-	"""
-	Why the groups cannot be stored
-	"""
-	checkGroups(groups: [GroupInput!]!): String
 	"""
 	What a key would do, without doing it. Invalid keybindings give nothing
 	"""
@@ -438,56 +418,10 @@ input RemoteHostInput {
 	environmentId: String!
 	label: String!
 	"""
-	The JSON text of a shell snapshot with `snapshotSequence`, `projects` and `threads`. Without
-	one, the host keeps the threads that it has
+	The JSON text of a shell snapshot with `snapshotSequence` and `threads`. Without one, the host
+	keeps the threads that it has
 	"""
 	snapshotJson: String
-}
-
-type Rule {
-	kind: RuleKind!
-	"""
-	The compared text. Rules without one ignore it
-	"""
-	value: String!
-}
-
-input RuleInput {
-	kind: RuleKind!
-	"""
-	The compared text. Rules without one ignore it
-	"""
-	value: String! = ""
-}
-
-enum RuleKind {
-	ALL
-	"""
-	Threads that no manual group lists
-	"""
-	UNASSIGNED
-	"""
-	A word after `#` in the title
-	"""
-	TAG
-	"""
-	A part of the title
-	"""
-	TITLE
-	"""
-	The title or the id of the project
-	"""
-	PROJECT
-	"""
-	The label of the host
-	"""
-	HOST
-	"""
-	One of `input`, `working`, `failed`, `done` and `idle`
-	"""
-	STATUS
-	PINNED
-	SETTLED
 }
 
 union SaveResult = DeckState | Rejection
@@ -517,31 +451,6 @@ type Shortcuts {
 	moves: [String!]!
 }
 
-"""
-A tree to start from.
-"""
-enum Template {
-	"""
-	Two tiers: everything, projects, routines and threads by hand
-	"""
-	DEFAULT
-	"""
-	Three tiers: work areas, projects and status
-	"""
-	WORKSPACE
-	"""
-	Four tiers: areas, hosts, projects and status
-	"""
-	DEEP
-}
-
-type TemplateInfo {
-	id: Template!
-	title: String!
-	description: String!
-	groups: [Group!]!
-}
-
 type Thread {
 	id: String!
 	"""
@@ -558,9 +467,9 @@ type Thread {
 	pinned: Boolean!
 	settled: Boolean!
 	"""
-	The manual group that lists the thread
+	The folder of the thread, or null in Root
 	"""
-	groupId: String
+	folderId: String
 }
 
 """

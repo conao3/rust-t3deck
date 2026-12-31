@@ -41,18 +41,20 @@ export function threadPath(environmentId: string | null, id: string): string | n
   return `/${encodeURIComponent(environmentId)}/${encodeURIComponent(id)}`
 }
 
-type Shown = Pick<DeckState, "hosts" | "threads">
+type Shown = Pick<DeckState, "hosts"> & { columns: Pick<DeckState["columns"][number], "threads">[] }
 
 /** The thread of the deck that a route of T3 Code shows. */
 export function threadOf(
-  { hosts, threads }: Shown,
+  { hosts, columns }: Shown,
   pathname: string | null,
 ): Pick<Thread, "id" | "environmentId"> | null {
   try {
     const [first, second, ...rest] = (pathname ?? "").split("/").slice(1).map(decodeURIComponent)
     if (!first || rest.length > 0) return null
     // A route without a host only counts when the deck shows a thread with this id.
-    if (!second) return threads.find(({ id }) => id === first) ?? null
+    if (!second) {
+      return columns.flatMap(({ threads }) => threads).find(({ id }) => id === first) ?? null
+    }
     const isKnown = hosts.some(({ environmentId }) => environmentId === first)
     return isKnown ? { environmentId: first, id: second } : null
   } catch {

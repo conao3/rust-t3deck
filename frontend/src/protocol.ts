@@ -1,4 +1,5 @@
 import type { RemoteHost } from "./api.ts"
+import { MAX_LEVELS } from "./folders.ts"
 import type { KeyInput, KeyStage } from "./interceptor.js"
 
 /** Messages of the bridge script in `src/bridge.js`. */
@@ -21,10 +22,10 @@ const isFields = (value: unknown): value is Fields => typeof value === "object" 
 
 function parseStage(value: unknown): KeyStage | null {
   if (!isFields(value)) return null
-  const { awaiting, tier } = value
-  if (awaiting !== "IDLE" && awaiting !== "TIER" && awaiting !== "SLOT") return null
-  return typeof tier === "number" && Number.isInteger(tier) && tier >= 0 && tier <= 9
-    ? { awaiting, tier }
+  const { awaiting, level } = value
+  if (awaiting !== "IDLE" && awaiting !== "LEVEL" && awaiting !== "SLOT") return null
+  return typeof level === "number" && Number.isInteger(level) && level >= 0 && level <= MAX_LEVELS
+    ? { awaiting, level }
     : null
 }
 

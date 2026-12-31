@@ -3,14 +3,14 @@
 
 use crate::config::Config;
 use crate::graph::{
-    Connection as Link, ConnectionStatus, DeckSchema, DeckState, PressedKey, Thread, state_text,
+    Connection as Link, ConnectionStatus, DeckSchema, DeckState, PressedKey, state_text,
 };
 use crate::hosts::{Merged, Primary, RemoteHostInput, Remotes};
-use crate::keys::model::{Action, Direction, Target};
+use crate::keys::model::{Action, Direction};
 use crate::keys::{KeyInput, KeyStage, Keybindings, press};
 use crate::shell::Shell;
-use crate::tree::model::{Cursor, Move};
-use crate::tree::{self, assignments};
+use crate::tree::model::{Cursor, Item, Move};
+use crate::tree::{self, Change, Deck};
 use crate::upstream::{Upstream, origin_text};
 use async_graphql::SimpleObject;
 use serde::Deserialize;
@@ -41,7 +41,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// What host rules compare and host groups are named after.
+    /// The label of the host in the sidebar.
     fn host(&self) -> &str {
         self.label.as_deref().unwrap_or(&self.url)
     }
@@ -90,19 +90,18 @@ impl State {
         Merged::new(&primary, &self.remotes, self.shows_settled())
     }
 
-    fn tree(&self, merged: &Merged) -> tree::model::Tree {
-        tree::tree(
-            &self.config.groups,
-            &merged.projects,
-            &merged.threads,
-            &merged.hosts,
-        )
+    fn deck<'a>(&'a self, merged: &'a Merged) -> Deck<'a> {
+        Deck {
+            folders: &self.config.folders,
+            threads: &merged.threads,
+            levels: self.config.preferences.levels,
+        }
     }
 
     /// Moves the cursor and returns the thread to open.
     fn navigate(&mut self, merged: &Merged, current: Option<String>, step: Move) -> Option<String> {
         let cursor = self.cursor.clone();
-        let (cursor, open) = tree::model::navigate(self.tree(merged), cursor, current, step);
+        let (cursor, open) = self.deck(merged).navigate(cursor, current, step);
         self.cursor = cursor;
         self.revision += 1;
         open
@@ -190,30 +189,11 @@ impl Feed {
     }
 
     pub fn keybindings(&self) -> Keybindings {
-        self.lock().config.keybindings.clone()
+        self.lock().config.active_keybindings()
     }
 
     fn render(&self, state: &State, merged: Merged) -> DeckState {
-        let columns = tree::columns(state.tree(&merged), &state.cursor);
-        let assigned = assignments(&state.config.groups);
-        let mut rows: std::collections::HashMap<String, _> = merged
-            .threads
-            .into_iter()
-            .map(|row| (row.id.clone(), row))
-            .collect();
-        let threads = columns.threads.iter().filter_map(|id| {
-            let row = rows.remove(id)?;
-            Some(Thread {
-                group_id: assigned.get(row.id.as_str()).map(|id| id.to_string()),
-                id: row.id,
-                environment_id: row.environment_id,
-                host: row.host,
-                title: row.title,
-                indicator: row.indicator,
-                pinned: row.pinned,
-                settled: row.settled,
-            })
-        });
+        let (columns, focus) = state.deck(&merged).columns(&state.cursor);
         DeckState {
             revision: state.revision,
             proxy_origin: self.proxy_origin.clone(),
@@ -222,11 +202,9 @@ impl Feed {
             connection: state.link.clone(),
             server: state.server.clone(),
             hosts: merged.hosts,
-            projects: tree::logical_projects(merged.projects),
-            threads: threads.collect(),
-            columns: columns.groups,
-            focus: columns.focus,
-            shortcuts: state.config.keybindings.shortcuts(),
+            columns,
+            focus,
+            shortcuts: state.config.active_keybindings().shortcuts(),
             config: state.config(),
         }
     }
@@ -251,13 +229,10 @@ impl Feed {
         current: Option<String>,
     ) -> Result<PressedKey, Vec<String>> {
         let mut state = self.lock();
-        let (action, resolution) = press(state.config.keybindings.keymap()?, stage, input);
+        let (action, resolution) = press(state.config.active_keybindings().keymap()?, stage, input);
         let step = match action {
             Action::Ignore | Action::Wait | Action::Cancel => None,
-            Action::Select { target, slot } => Some(match target {
-                Target::Group { tier } => Move::Group { tier, slot },
-                Target::Thread => Move::Thread { slot },
-            }),
+            Action::Select { level, slot } => Some(Move::Slot { level, slot }),
             Action::Move { direction } => Some(match direction {
                 Direction::Next => Move::Next,
                 Direction::Previous => Move::Previous,
@@ -280,29 +255,31 @@ impl Feed {
         })
     }
 
-    /// Selects a group by its id, which stays right when the list changed since the page drew it.
-    pub fn select(&self, tier: u32, id: &str) -> DeckState {
+    /// Chooses an entry of a column. One that is not there changes nothing.
+    pub fn choose(&self, level: u32, item: Item) -> DeckState {
         let mut state = self.lock();
         let merged = state.merged();
-        let columns = tree::columns(state.tree(&merged), &state.cursor);
-        let slot = |index: usize| (index as u64 + 1).into();
-        let step = if tier == 0 {
-            let found = columns.threads.iter().position(|thread| thread == id);
-            found.map(|index| Move::Thread { slot: slot(index) })
-        } else {
-            let column = columns.groups.get(tier as usize - 1);
-            let found =
-                column.and_then(|column| column.groups.iter().position(|group| group.id == id));
-            found.map(|index| Move::Group {
-                tier: u64::from(tier).into(),
-                slot: slot(index),
-            })
-        };
+        let step = state.deck(&merged).slot(&state.cursor, level, &item);
         if let Some(step) = step {
             state.navigate(&merged, None, step);
             self.publish_now();
         }
         self.render(&state, merged)
+    }
+
+    /// Changes the folders and stores them.
+    pub fn change(&self, change: Change) -> Result<DeckState, EditError> {
+        self.edit_with(|config, cursor| {
+            let next = tree::change(&config.folders, change.clone());
+            config.folders = next.map_err(|problem| vec![problem])?;
+            match &change {
+                Change::Create { id, .. } => *cursor = tree::reveal(&config.folders, id),
+                // The folders in it take its place, so that a selection below it stays.
+                Change::Delete { id } => cursor.path.retain(|selected| selected != id),
+                _ => {}
+            }
+            Ok(())
+        })
     }
 
     /// Replaces the remote hosts by those that the embedded T3 Code is connected to.
@@ -327,9 +304,17 @@ impl Feed {
         &self,
         change: impl FnOnce(&mut Config) -> Result<(), Vec<String>>,
     ) -> Result<DeckState, EditError> {
+        self.edit_with(|config, _| change(config))
+    }
+
+    fn edit_with(
+        &self,
+        change: impl FnOnce(&mut Config, &mut Cursor) -> Result<(), Vec<String>>,
+    ) -> Result<DeckState, EditError> {
         let mut state = self.lock();
         let mut config = state.config();
-        change(&mut config).map_err(EditError::Rejected)?;
+        let mut cursor = state.cursor.clone();
+        change(&mut config, &mut cursor).map_err(EditError::Rejected)?;
         let config = config.validated().map_err(EditError::Rejected)?;
         // A flag of this run is stored only when the user changes the setting.
         let mut stored = config.clone();
@@ -342,6 +327,7 @@ impl Feed {
             state.show_settled = None;
         }
         state.config = stored;
+        state.cursor = cursor;
         state.revision += 1;
         self.show_settled.send_if_modified(|shown| {
             let next = state.shows_settled();
@@ -536,17 +522,16 @@ mod tests {
         let feed = Feed::new(upstream, "http://127.0.0.1:1".into(), false, settings);
         let thread = |id: &str, title: &str, minute: u32, settled: Option<&str>| {
             json!({
-                "id": id, "projectId": "p", "title": title, "status": "completed",
+                "id": id, "title": title, "status": "completed",
                 "updatedAt": format!("2026-01-01T00:{minute:02}:00.000Z"), "settledOverride": settled,
             })
         };
         feed.update(|state| {
             state.shell.apply(json!({"kind": "snapshot", "snapshot": {
                 "snapshotSequence": 1,
-                "projects": [{"id": "p", "title": "Deck"}],
                 "threads": [
                     thread("a", "Newest", 3, None),
-                    thread("b", "Nightly #routine", 2, None),
+                    thread("b", "Nightly", 2, None),
                     thread("c", "Old", 1, Some("settled")),
                 ],
             }}));
@@ -554,12 +539,31 @@ mod tests {
         feed
     }
 
-    fn ids(state: &DeckState) -> Vec<&str> {
-        state
+    /// The threads in the column of a level, from 1.
+    fn ids(state: &DeckState, level: usize) -> Vec<&str> {
+        let column = &state.columns[state.columns.len() - level];
+        column
             .threads
             .iter()
             .map(|thread| thread.id.as_str())
             .collect()
+    }
+
+    fn create(feed: &Feed, parent: Option<&str>, id: &str) -> DeckState {
+        let create = Change::Create {
+            parent: parent.map(str::to_string),
+            id: id.into(),
+            title: id.to_uppercase(),
+        };
+        feed.change(create).unwrap()
+    }
+
+    fn file(feed: &Feed, thread: &str, target: Option<&str>) -> DeckState {
+        let file = Change::File {
+            thread: thread.into(),
+            target: target.map(str::to_string),
+        };
+        feed.change(file).unwrap()
     }
 
     fn digit(digit: u32, ctrl: bool, alt: bool) -> KeyInput {
@@ -572,38 +576,101 @@ mod tests {
     }
 
     #[test]
-    fn keys_open_threads_of_the_selected_group() {
+    fn keys_reach_folders_and_threads() {
         let directory = tempfile::tempdir().unwrap();
         let feed = feed(&directory);
         let press = |stage, input| feed.press(stage, &input, Some("a".into())).unwrap();
-        let opened = press(KeyStage::IDLE, digit(2, true, false));
+        // Root is level 2, and its threads have slots although no folder exists.
+        let opened = press(KeyStage::IDLE, digit(2, false, true));
         assert_eq!(opened.open_thread.as_deref(), Some("b"));
         assert_eq!(opened.state.focus, 2);
+        assert_eq!(
+            press(KeyStage::IDLE, digit(1, true, false)).open_thread,
+            None
+        );
+        create(&feed, None, "work");
+        file(&feed, "b", Some("work"));
+        let state = feed.state();
+        assert_eq!(
+            (ids(&state, 2), ids(&state, 1)),
+            (vec!["a", "c"], vec!["b"])
+        );
+        assert_eq!(state.columns[1].title, "WORK");
+        assert_eq!(
+            state.columns[1].threads[0].folder_id.as_deref(),
+            Some("work")
+        );
+        // The folder takes the first slot of Root.
+        assert_eq!(
+            press(KeyStage::IDLE, digit(2, false, true))
+                .open_thread
+                .as_deref(),
+            Some("a")
+        );
+        let below = press(KeyStage::IDLE, digit(1, true, false));
+        assert_eq!(below.open_thread.as_deref(), Some("b"));
+        assert_eq!(below.state.focus, 1);
         let next = KeyInput {
             key: "n".into(),
             ctrl: true,
             alt: true,
             ..KeyInput::default()
         };
-        if crate::keys::Os::current() != crate::keys::Os::Windows {
-            assert_eq!(
-                press(KeyStage::IDLE, next).open_thread.as_deref(),
-                Some("b")
-            );
-        }
         assert_eq!(
-            ids(&press(KeyStage::IDLE, digit(3, false, true)).state),
-            ["b"]
+            feed.press(KeyStage::IDLE, &next, Some("b".into()))
+                .unwrap()
+                .open_thread
+                .as_deref(),
+            Some("b")
         );
         let slot = KeyStage {
             awaiting: Awaiting::Slot,
-            tier: 1,
+            level: 2,
         };
-        let projects = press(slot, digit(2, false, false)).state;
-        assert_eq!(projects.columns[1].groups[0].title, "Deck");
-        assert_eq!(projects.columns[1].title.as_deref(), Some("Projects"));
-        let state = feed.select(0, "c");
-        assert_eq!(state.focus, 3);
+        assert_eq!(
+            press(slot, digit(3, false, false)).open_thread.as_deref(),
+            Some("c")
+        );
+        // Level 3 has no column, so that its keys stay with T3 Code.
+        assert!(
+            press(KeyStage::IDLE, digit(1, true, true))
+                .resolution
+                .ignored
+        );
+        let state = feed.choose(2, Item::Thread { id: "c".into() });
+        assert_eq!(state.focus, 2);
+    }
+
+    #[test]
+    fn folders_keep_a_useful_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let feed = feed(&directory);
+        let selected = |state: &DeckState| {
+            let ids = state.columns.iter();
+            ids.filter_map(|column| column.selected_folder_id.clone())
+                .collect::<Vec<_>>()
+        };
+        create(&feed, None, "work");
+        let state = create(&feed, Some("work"), "front");
+        assert_eq!(selected(&state), ["work", "front"]);
+        assert_eq!(state.focus, 1);
+        file(&feed, "a", Some("front"));
+        file(&feed, "b", Some("work"));
+        let state = feed.edit(|config| {
+            config.preferences.levels = 3;
+            Ok(())
+        });
+        let state = state.unwrap();
+        assert_eq!(state.focus, 2, "the same directory stays active");
+        assert_eq!(ids(&state, 1), ["a"]);
+        let state = feed.change(Change::Delete { id: "work".into() }).unwrap();
+        assert_eq!(selected(&state), ["front"]);
+        assert_eq!(ids(&state, 3), ["b", "c"]);
+        assert_eq!(ids(&state, 2), ["a"]);
+        let state = feed.change(Change::Delete { id: "front".into() });
+        assert_eq!(ids(&state.unwrap(), 3), ["a", "b", "c"]);
+        let refused = feed.change(Change::Delete { id: "gone".into() });
+        assert!(matches!(refused, Err(EditError::Rejected(_))));
     }
 
     #[test]
@@ -624,9 +691,8 @@ mod tests {
             snapshot_json: Some(
                 json!({
                     "snapshotSequence": 1,
-                    "projects": [{"id": "other", "title": "deck"}],
                     "threads": [{
-                        "id": thread, "projectId": "other", "title": thread, "status": "completed",
+                        "id": thread, "title": thread, "status": "completed",
                         "updatedAt": "2026-01-01T00:02:30.000Z",
                     }],
                 })
@@ -635,8 +701,7 @@ mod tests {
         };
         feed.sync_remote_hosts(vec![host("beta-id", "r"), host("alpha-id", "stale")]);
         let state = feed.state();
-        assert_eq!(ids(&state), ["a", "r", "b", "c"]);
-        assert_eq!(state.projects.len(), 1);
+        assert_eq!(ids(&state, 2), ["a", "r", "b", "c"]);
         let hosts: Vec<_> = state
             .hosts
             .iter()
@@ -645,7 +710,7 @@ mod tests {
         assert_eq!(hosts, [("alpha", true, 3), ("beta", false, 1)]);
 
         let open = |slot| {
-            let pressed = feed.press(KeyStage::IDLE, &digit(slot, true, false), None);
+            let pressed = feed.press(KeyStage::IDLE, &digit(slot, false, true), None);
             let pressed = pressed.unwrap();
             (pressed.open_thread, pressed.open_environment_id)
         };
@@ -657,10 +722,14 @@ mod tests {
             json!({"kind": "thread.removed", "sequence": 2, "location": "active", "threadId": "r"});
         feed.apply_remote_items("alpha-id", vec![removed.clone()]);
         feed.apply_remote_items("unknown", vec![removed.clone()]);
-        assert_eq!(ids(&feed.state()), ["a", "r", "b", "c"]);
+        assert_eq!(ids(&feed.state(), 2), ["a", "r", "b", "c"]);
         feed.apply_remote_items("beta-id", vec![removed]);
-        assert_eq!(ids(&feed.state()), ["a", "b", "c"]);
+        assert_eq!(ids(&feed.state(), 2), ["a", "b", "c"]);
+        // The thread of a host that is away keeps its folder.
+        create(&feed, None, "far");
+        file(&feed, "r", Some("far"));
         feed.sync_remote_hosts(vec![]);
+        assert_eq!(feed.state().config.folders[0].threads, ["r"]);
         assert_eq!(feed.state().hosts.len(), 1);
     }
 
@@ -669,20 +738,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let feed = feed(&directory);
         let path = directory.path().join("config.toml");
-        assert_eq!(ids(&feed.state()), ["a", "b", "c"]);
-        let state = feed.edit(|config| {
-            config.move_thread("b", Some("focus".into()));
-            Ok(())
-        });
-        let state = state.unwrap();
+        assert_eq!(ids(&feed.state(), 2), ["a", "b", "c"]);
+        let state = create(&feed, None, "work");
         assert!(state.config.preferences.show_settled);
-        assert_eq!(state.threads[1].group_id.as_deref(), Some("focus"));
         assert!(!Config::load(&path).unwrap().preferences.show_settled);
         let edited = feed.edit(|config| {
             config.preferences.show_settled = false;
             Ok(())
         });
-        assert_eq!(ids(&edited.unwrap()), ["a", "b"]);
+        assert_eq!(ids(&edited.unwrap(), 2), ["a", "b"]);
         assert!(!*feed.show_settled.borrow());
     }
 
@@ -692,9 +756,10 @@ mod tests {
         let mut feed = feed(&directory);
         feed.config_path = "/dev/null/config.toml".into();
         let before = feed.state();
-        let result = feed.edit(|config| {
-            config.groups.clear();
-            Ok(())
+        let result = feed.change(Change::Create {
+            parent: None,
+            id: "work".into(),
+            title: "Work".into(),
         });
         assert!(matches!(result, Err(EditError::File(_))));
         let after = feed.state();
