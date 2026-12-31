@@ -316,7 +316,7 @@ function Editor(props: {
           />
           <TextInput
             numeric
-            label="Port of the embedded T3 Code, from the next start (0: any free port)"
+            label="Port of t3deck and the embedded T3 Code, from the next start (0: any free port)"
             value={port}
             onChange={setPort}
           />

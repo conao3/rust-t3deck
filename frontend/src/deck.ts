@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { useEffect } from "react"
-import { api, type DeckState, type Host, type Thread } from "./api.ts"
+import { api, BASE, type DeckState, type Host, type Thread } from "./api.ts"
 
 const STATE = ["state"]
 
@@ -15,7 +15,7 @@ export function showState(client: QueryClient, next: DeckState) {
 export function useDeckState(): DeckState | null {
   const client = useQueryClient()
   useEffect(() => {
-    const events = new EventSource("/api/events")
+    const events = new EventSource(`${BASE}api/events`)
     // Another run of the deck counts its revisions from the start.
     let first = true
     events.addEventListener("open", () => {

@@ -116,12 +116,28 @@ type SaveResult =
   | ({ __typename: "DeckState" } & DeckState)
   | { __typename: "Rejection"; problems: string[] }
 
-async function run<T>(operationName: string, variables: object = {}): Promise<T> {
-  const response = await fetch("/api/graphql", {
+/** The path of the deck. T3 Code has all other paths of the origin. */
+export const BASE = "/__t3deck__/"
+
+let token: string | undefined
+
+/** Sends a request with the token that the server wrote into this page. */
+function post(path: string, init: { headers?: Record<string, string>; body?: string } = {}) {
+  token ??= document.querySelector<HTMLMetaElement>('meta[name="t3deck-token"]')?.content ?? ""
+  return fetch(`${BASE}${path}`, {
+    ...init,
     method: "POST",
+    headers: { ...init.headers, "x-t3deck-token": token },
+  })
+}
+
+async function run<T>(operationName: string, variables: object = {}): Promise<T> {
+  const response = await post("api/graphql", {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ query: operations, operationName, variables }),
   })
+  // Every run of the server has a token of its own.
+  if (response.status === 403) throw new Error("t3deck has started again. Reload this page.")
   if (!response.ok) throw new Error(`t3deck does not answer (HTTP ${response.status})`)
   const answer: { data?: T; errors?: { message: string }[] } = await response.json()
   if (answer.errors?.[0] || !answer.data) {
@@ -189,7 +205,7 @@ export const api = {
 
 /** Asks for the page that signs the embedded T3 Code in. */
 export async function requestPairing(): Promise<string> {
-  const response = await fetch("/api/pair-local", { method: "POST" })
+  const response = await post("api/pair-local")
   const body: { bootstrapUrl?: string; message?: string } = await response.json()
   if (!response.ok || !body.bootstrapUrl) {
     throw new Error(body.message ?? `pairing failed (HTTP ${response.status})`)

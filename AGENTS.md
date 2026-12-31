@@ -5,8 +5,9 @@
 ## Architecture
 
 - **Hosts**: every host runs one `t3 serve`. The deck follows the primary host itself, and learns the remote hosts and their threads from the embedded T3 Code, which owns their connections and credentials. Switching the primary host is out of scope.
-- **Deck server** (`src/deck.rs`, `127.0.0.1:<port>`): the React page (`rust-embed`), the GraphQL API (`/api/graphql`), the live state (`/api/state`, and `/api/events` as server-sent events) and `POST /api/pair-local`.
-- **Reverse proxy** (`src/proxy.rs`, `src/headers.rs`, `127.0.0.1:<proxy_port>`): gives the embedded T3 Code an origin of its own, relays HTTP and WebSocket traffic, and injects the bridge.
+- **Server** (`src/app.rs`): one listener on `127.0.0.1:<port>`. It refuses every other `Host`, gives `/__t3deck__` and everything below it to the deck, and all other paths to the reverse proxy.
+- **Deck** (`src/deck.rs`, `/__t3deck__/`): the React page (`rust-embed`), the GraphQL API (`api/graphql`), the live state (`api/state`, and `api/events` as server-sent events) and `POST api/pair-local`.
+- **Reverse proxy** (`src/proxy.rs`, `src/headers.rs`): serves the embedded T3 Code on the origin of the deck page, relays HTTP and WebSocket traffic, and injects the bridge.
 - **Bridge** (`src/bridge.js`): hides the sidebar of T3 Code, forwards configured keys, reports the remote hosts, and navigates with `postMessage`.
 - **Observer** (`frontend/src/observer.js`, a part of the bridge): reads the hosts and their stored thread lists from the IndexedDB `t3code:connection-runtime`, follows writes to its `catalog` and `shell` stores, and follows `orchestration.subscribeShell` on the sockets to remote hosts. The page forwards both with the mutations `syncRemoteHosts` and `applyRemoteHostItems`, one after another.
 - **Hosts** (`src/hosts.rs`): the remote hosts, in memory only, and the merge of all hosts into one list of threads, projects and labels.
@@ -16,8 +17,10 @@
 
 ## Rules
 
-- The proxy rewrites `Origin` and `Referer` only when they name the proxy itself, narrows `frame-ancestors` to `'self'` and the deck, and leaves isolated pages alone.
-- `POST /api/pair-local` needs the origin of the deck page and a loopback server. `/api/graphql` refuses every foreign `Origin`.
+- The proxy rewrites `Origin` and `Referer` only when they name the proxy itself, narrows `frame-ancestors` to `'self'`, and leaves isolated pages alone.
+- The deck page and the embedded T3 Code must share scheme, host and port. WebKit keeps the IndexedDB and the local storage of a frame from another origin in memory only, and T3 Code stores its hosts and settings there.
+- The server writes a random token of each run into the deck page (`<meta name="t3deck-token">`), and the page sends it as `X-T3Deck-Token`. `POST api/pair-local` needs the own `Origin`, the token and a loopback server. `api/graphql` needs the own `Origin` and the token when the request has an `Origin`, and answers local programs, which send none.
+- The token stops other sites and sandboxed frames. It is no boundary against T3 Code itself, whose scripts share the origin and can read the deck page.
 - `frontend/src/api.graphql` holds every operation. The live state is the answer of its `State` query, so events and answers have one shape.
 - `frontend/src/interceptor.js` decides which keys leave a page. The deck page imports it, and `src/bridge.rs` inlines it into the bridge, so it must stay plain JavaScript with one `export function`. It never decides what a key does.
 - `frontend/src/observer.js` is inlined the same way, into one scope with `interceptor.js` and `src/bridge.js`, so their top-level names must differ. The catalog of T3 Code holds credentials, and socket addresses carry tickets: build every message from named fields, never read `credentials` or `remoteDpopTokens`, and never report or log an address. An error in it must not reach T3 Code.
@@ -25,7 +28,7 @@
 - Live changes need a socket whose origin is a `wsBaseUrl` in the profiles of T3 Code. Hosts that are only reachable over T3 Connect or SSH have none, and follow the stored lists.
 - A thread belongs to the first host that lists its id, with the primary host first. Labels of hosts are unique, because host groups and host rules use them. The route of a thread is `/<environment id>/<thread id>`.
 - Projects of several hosts with the same title (ASCII case ignored) share one key, `title:<title>`, and projects of one host never do. `tree` in `src/tree.rs` turns the id in a project rule into that key, so the Lean core sees keys only.
-- Without `--proxy-port`, the port of the settings (4774 at first) is used, or a free port while it is taken. Browsers keep the session and the settings of T3 Code per origin. An explicit port is used or the start fails.
+- `--port` and `--proxy-port` name the same port, and two different values are an error. Without them, the port of the settings (`proxy-port`, 4774 at first) is used, or a free port while it is taken. Browsers keep the session and the settings of T3 Code per origin. An explicit port is used or the start fails, and 0 picks a free one.
 - Verify GUI changes on a headless desktop (`sellaite`), never on the active `DISPLAY`.
 - This is an unofficial third-party tool. Do not include logos or trademarks of T3 Code.
 - Documents, UI texts and sources avoid U+00B7, U+30FB and U+2014. In Lean, write `.` for proof bullets.

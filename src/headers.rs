@@ -6,12 +6,12 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
-/// The origins on both sides of the proxy and the only page that may embed it.
+/// The origins on both sides of the proxy.
 #[derive(Debug, Clone, Copy)]
 pub struct Origins<'a> {
     pub upstream: &'a str,
+    /// Also the origin of the deck page
     pub proxy: &'a str,
-    pub deck: &'a str,
 }
 
 const HOP_BY_HOP: [&str; 8] = [
@@ -142,8 +142,8 @@ pub fn is_isolated(headers: &HeaderMap) -> bool {
 
 /// The headers returned to the browser.
 ///
-/// The framing ban of the app is narrowed to the deck instead of dropped, because the proxy would
-/// otherwise let every website frame a signed-in T3 Code.
+/// The framing ban of the app is narrowed to the origin of the deck instead of dropped, because the
+/// proxy would otherwise let every website frame a signed-in T3 Code.
 pub fn downstream_response(upstream: &HeaderMap, origins: Origins<'_>) -> HeaderMap {
     let mut headers = upstream.clone();
     remove_hop_by_hop(&mut headers);
@@ -173,7 +173,7 @@ pub fn downstream_response(upstream: &HeaderMap, origins: Origins<'_>) -> Header
     let kept = policies
         .iter()
         .filter_map(|value| strip_frame_ancestors(value));
-    let framing = format!("frame-ancestors 'self' {}", origins.deck);
+    let framing = "frame-ancestors 'self'".to_string();
     for policy in kept.chain([framing]) {
         if let Ok(value) = HeaderValue::from_str(&policy) {
             headers.append(CONTENT_SECURITY_POLICY, value);
@@ -212,7 +212,6 @@ mod tests {
     const ORIGINS: Origins<'static> = Origins {
         upstream: "http://127.0.0.1:3774",
         proxy: "http://127.0.0.1:4001",
-        deck: "http://127.0.0.1:4000",
     };
 
     fn map(pairs: &[(&'static str, &str)]) -> HeaderMap {
@@ -326,10 +325,7 @@ mod tests {
         assert!(!headers.contains_key(X_FRAME_OPTIONS));
         assert_eq!(
             policies(&headers),
-            [
-                "img-src data:",
-                "frame-ancestors 'self' http://127.0.0.1:4000"
-            ]
+            ["img-src data:", "frame-ancestors 'self'"]
         );
     }
 

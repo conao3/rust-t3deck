@@ -13,8 +13,7 @@ fn options(home: &TempDir) -> Options {
         // Nothing listens on the discard port, and no base directory exists.
         server_url: Some("http://127.0.0.1:9".parse().unwrap()),
         base_dir: "/nonexistent".into(),
-        port: 0,
-        proxy_port: Some(0),
+        port: Some(0),
         auto_pair: false,
         config: config_path(home),
         show_settled: None,
@@ -28,6 +27,8 @@ fn config_path(home: &TempDir) -> PathBuf {
 struct Page {
     home: TempDir,
     running: Running,
+    /// The token in the page
+    token: String,
     http: reqwest::Client,
 }
 
@@ -36,22 +37,31 @@ impl Page {
         let home = tempfile::tempdir().unwrap();
         let running = app::start(options(&home)).await.unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let html = http.get(&running.deck_url).send().await.unwrap();
+        let html = html.text().await.unwrap();
+        let (_, token) = html
+            .split_once("<meta name=\"t3deck-token\" content=\"")
+            .unwrap();
+        let token = token.split_once('"').unwrap().0.to_string();
         Self {
             home,
             running,
+            token,
             http,
         }
     }
 
     fn request(&self, name: &str, variables: Value) -> reqwest::RequestBuilder {
         self.http
-            .post(format!("{}/api/graphql", self.running.deck_origin))
+            .post(format!("{}api/graphql", self.running.deck_url))
             .json(&json!({"query": OPERATIONS, "operationName": name, "variables": variables}))
     }
 
     async fn run(&self, name: &str, variables: Value) -> Value {
         let request = self.request(name, variables);
-        let request = request.header("origin", &self.running.deck_origin);
+        let request = request
+            .header("origin", &self.running.deck_origin)
+            .header("x-t3deck-token", &self.token);
         let mut answer: Value = request.send().await.unwrap().json().await.unwrap();
         assert_eq!(answer["errors"], Value::Null, "{name}");
         answer["data"].take()
@@ -172,7 +182,7 @@ async fn settings_are_checked_and_stored() {
     let again = app::start(options(&page.home)).await.unwrap();
     let state: Value = page
         .http
-        .get(format!("{}/api/state", again.deck_origin))
+        .get(format!("{}api/state", again.deck_url))
         .send()
         .await
         .unwrap()
@@ -295,29 +305,45 @@ async fn remote_hosts_come_from_the_page() {
     assert_eq!(page.stored().matches("alpha").count(), 0);
 
     let foreign = page.request("SyncRemoteHosts", json!({"hosts": []}));
-    let foreign = foreign.header("origin", &page.running.proxy_origin);
+    let foreign = foreign
+        .header("origin", "http://127.0.0.1:5173")
+        .header("x-t3deck-token", &page.token);
     assert_eq!(foreign.send().await.unwrap().status(), 403);
 }
 
 #[tokio::test]
 async fn only_the_deck_page_can_use_the_api() {
     let page = Page::open().await;
-    for (origin, expected) in [
-        (Some(page.running.deck_origin.as_str()), 200),
-        (Some(page.running.proxy_origin.as_str()), 403),
-        (Some("null"), 403),
-        (Some("https://example.com"), 403),
-        (None, 200),
+    let other = Page::open().await;
+    assert!(page.token.len() == 64 && page.token != other.token);
+    let own = Some(page.running.deck_origin.as_str());
+    let token = Some(page.token.as_str());
+    let pair = format!("{}api/pair-local", page.running.deck_url);
+    // No `t3 serve` runs, so an accepted request for a pairing token ends with 409.
+    for (origin, token, state, pairing) in [
+        (own, token, 200, 409),
+        (own, None, 403, 403),
+        (own, Some(""), 403, 403),
+        (own, Some(other.token.as_str()), 403, 403),
+        (Some("null"), token, 403, 403),
+        (Some("https://example.com"), token, 403, 403),
+        (Some(other.running.deck_origin.as_str()), token, 403, 403),
+        (None, None, 200, 403),
+        (None, token, 200, 403),
     ] {
-        let mut request = page.request("State", json!({}));
-        if let Some(origin) = origin {
-            request = request.header("origin", origin);
+        for (request, expected) in [
+            (page.request("State", json!({})), state),
+            (page.http.post(&pair), pairing),
+        ] {
+            let request = [("origin", origin), ("x-t3deck-token", token)]
+                .into_iter()
+                .filter_map(|(name, value)| Some((name, value?)))
+                .fold(request, |request, (name, value)| {
+                    request.header(name, value)
+                });
+            let status = request.send().await.unwrap().status();
+            assert_eq!(status, expected, "{origin:?} {token:?}");
         }
-        assert_eq!(
-            request.send().await.unwrap().status(),
-            expected,
-            "{origin:?}"
-        );
     }
 }
 
@@ -327,7 +353,7 @@ async fn a_change_reaches_the_events_at_once() {
     let page = Page::open().await;
     let events = page
         .http
-        .get(format!("{}/api/events", page.running.deck_origin));
+        .get(format!("{}api/events", page.running.deck_url));
     let mut events = events.send().await.unwrap().bytes_stream();
     page.run("SelectItem", json!({"tier": 1, "id": "focus"}))
         .await;
@@ -351,13 +377,13 @@ async fn the_preferred_port_is_used_while_it_is_free() {
     std::fs::create_dir_all(directory).unwrap();
     let text = format!("version = 1\n[preferences]\nproxy-port = {port}\n");
     std::fs::write(config_path(&home), text).unwrap();
-    let start = async |proxy_port| {
+    let start = async |port| {
         app::start(Options {
-            proxy_port,
+            port,
             ..options(&home)
         })
         .await
-        .map(|running| running.proxy_origin)
+        .map(|running| running.deck_origin)
     };
     let preferred = format!("http://127.0.0.1:{port}");
     assert_ne!(start(None).await.unwrap(), preferred);

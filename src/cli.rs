@@ -68,12 +68,12 @@ pub struct StartArgs {
     /// T3 Code data directory (default: T3CODE_HOME, otherwise ~/.t3)
     #[arg(long, value_name = "PATH")]
     pub base_dir: Option<PathBuf>,
-    /// Loopback port of the deck (0 picks a free port)
-    #[arg(long, value_name = "INTEGER", default_value_t = 0)]
-    pub port: u16,
-    /// Loopback port of the embedded T3 Code (0 picks a free port). The default is the port of the
-    /// settings file, 4774 at first, or a free port while another program uses it. The browser keeps
-    /// the T3 Code settings per port
+    /// Loopback port of the deck and the embedded T3 Code (0 picks a free port). The default is the
+    /// port of the settings file, 4774 at first, or a free port while another program uses it. The
+    /// browser keeps the T3 Code settings per port
+    #[arg(long, value_name = "INTEGER")]
+    pub port: Option<u16>,
+    /// Another name of --port
     #[arg(long, value_name = "INTEGER")]
     pub proxy_port: Option<u16>,
     /// Settings file (default: $XDG_CONFIG_HOME/t3deck/config.toml, otherwise
@@ -99,12 +99,22 @@ fn parse_server_url(text: &str) -> Result<Url, String> {
 }
 
 impl StartArgs {
+    /// The deck and the embedded T3 Code share one port.
+    fn shared_port(&self) -> Result<Option<u16>, String> {
+        match (self.port, self.proxy_port) {
+            (Some(port), Some(proxy_port)) if port != proxy_port => Err(format!(
+                "--port {port} and --proxy-port {proxy_port} name one port; give only one of them"
+            )),
+            (port, proxy_port) => Ok(port.or(proxy_port)),
+        }
+    }
+
     pub fn options(self) -> Result<Options, String> {
+        let port = self.shared_port()?;
         Ok(Options {
             server_url: self.server_url,
             base_dir: t3wire::server::base_dir(self.base_dir).map_err(|e| e.to_string())?,
-            port: self.port,
-            proxy_port: self.proxy_port,
+            port,
             auto_pair: self.auto_pair,
             config: match self.config {
                 Some(path) => path,
@@ -148,11 +158,32 @@ mod tests {
             args.server_url.as_ref().unwrap().as_str(),
             "http://127.0.0.1:3774/"
         );
-        assert_eq!((args.port, args.proxy_port), (0, Some(4001)));
         let options = args.options().unwrap();
+        assert_eq!(options.port, Some(4001));
         assert!(options.auto_pair);
         assert_eq!(options.show_settled, Some(true));
         assert_eq!(options.config, PathBuf::from("/c.toml"));
+    }
+
+    #[test]
+    fn both_port_options_name_one_port() {
+        let shared = |port, proxy_port| {
+            StartArgs {
+                port,
+                proxy_port,
+                ..StartArgs::default()
+            }
+            .shared_port()
+        };
+        assert_eq!(shared(None, None), Ok(None));
+        assert_eq!(shared(Some(0), None), Ok(Some(0)));
+        assert_eq!(shared(None, Some(4001)), Ok(Some(4001)));
+        assert_eq!(shared(Some(4001), Some(4001)), Ok(Some(4001)));
+        let error = shared(Some(4000), Some(4001)).unwrap_err();
+        assert!(
+            error.contains("--port 4000") && error.contains("--proxy-port 4001"),
+            "{error}"
+        );
     }
 
     #[test]

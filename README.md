@@ -93,16 +93,17 @@ The settings are in `$XDG_CONFIG_HOME/t3deck/config.toml`, or in `~/.config/t3de
 | `--base-dir <PATH>` | T3 Code data directory (default: `T3CODE_HOME`, otherwise `~/.t3`) |
 | `--config <PATH>` | Another settings file |
 | `--show-settled`, `--no-show-settled` | Show or hide settled threads in this run |
-| `--port <INTEGER>` | Port of the sidebar page (default: a free one) |
-| `--proxy-port <INTEGER>` | Port of the embedded T3 Code (default: 4774 or the port in the settings, and a free one while it is taken) |
+| `--port <INTEGER>` | Port of the sidebar page and the embedded T3 Code (default: 4774 or the port in the settings, and a free one while it is taken) |
+| `--proxy-port <INTEGER>` | Another name of `--port` |
 | `--auto-pair`, `--no-auto-pair` | Sign in to a local server without the button |
 
-`t3deck schema get-graphql-schema` prints the schema of the local API at `/api/graphql`. `--output json`, `text` or `table` selects the format.
+`t3deck schema get-graphql-schema` prints the schema of the local API at `/__t3deck__/api/graphql`. `--output json`, `text` or `table` selects the format.
 
 ## Architecture
 
 - **Primary host**: Streams live projects and threads of the local `t3 serve` over orchestration protocol 2 via [t3wire](https://github.com/conao3/rust-t3wire), while keeping all thread chat, diff review, approvals, and terminals handled by the real T3 Code Web UI.
-- **Dedicated local reverse proxy**: Runs an `axum` reverse proxy on a separate loopback port that proxies HTTP and WebSocket traffic to `t3 serve`, lets only the t3deck page embed it, rewrites its own origin for the session of T3 Code, and injects a small script that hides the built-in sidebar, forwards the configured shortcuts and reports the remote hosts.
+- **One local server**: Runs one `axum` server on a fixed loopback port. The sidebar page is at `/__t3deck__/`, and every other path is a reverse proxy to `t3 serve`. Both share one origin, so the WebView keeps the hosts and the settings of the embedded T3 Code across restarts.
+- **Reverse proxy**: Relays HTTP and WebSocket traffic to `t3 serve`, lets only the t3deck page embed it, rewrites its own origin for the session of T3 Code, and injects a small script that hides the built-in sidebar, forwards the configured shortcuts and reports the remote hosts.
 - **Remote hosts**: The embedded T3 Code connects to them. The script reports only their names, projects and thread states to the local GraphQL API, which joins them with the primary host.
 - **Desktop + Web**: Built in Rust + Tauri 2 (single WebView) with a React 19 + TanStack + React Aria Components + Tailwind CSS v4 frontend and a local GraphQL API.
 

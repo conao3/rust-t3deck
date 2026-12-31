@@ -1,7 +1,7 @@
-//! The proxy and the deck server against a fake `t3 serve`.
+//! The proxy and the deck page against a fake `t3 serve`.
 
 use axum::extract::ws::{Message as WsMessage, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
@@ -85,8 +85,7 @@ async fn start() -> (String, Running) {
     let running = app::start(Options {
         server_url: Some(upstream.parse().unwrap()),
         base_dir: "/nonexistent".into(),
-        port: 0,
-        proxy_port: Some(0),
+        port: Some(0),
         auto_pair: false,
         config: "/nonexistent/config.toml".into(),
         show_settled: None,
@@ -113,10 +112,7 @@ async fn the_page_can_be_framed_and_carries_one_bridge() {
     assert!(!headers.contains_key("x-frame-options"));
     assert!(!headers.contains_key("etag"));
     assert_eq!(headers["cache-control"], "no-store");
-    assert_eq!(
-        headers["content-security-policy"],
-        format!("frame-ancestors 'self' {}", running.deck_origin)
-    );
+    assert_eq!(headers["content-security-policy"], "frame-ancestors 'self'");
     let html = response.text().await.unwrap();
     assert_eq!(headers["content-length"], html.len().to_string());
     assert!(html.starts_with(&format!("<!doctype html><html><head><script {MARKER}>")));
@@ -180,11 +176,11 @@ async fn a_foreign_origin_is_not_disguised() {
 }
 
 #[tokio::test]
-async fn both_servers_refuse_other_host_names() {
+async fn other_host_names_are_refused() {
     let (_, running) = start().await;
-    for origin in [&running.proxy_origin, &running.deck_origin] {
+    for path in ["/", "/__t3deck__", "/__t3deck__/", "/__t3deck__/api/state"] {
         let status = http()
-            .get(format!("{origin}/"))
+            .get(format!("{}{path}", running.deck_origin))
             .header("host", "evil.example")
             .send()
             .await
@@ -242,32 +238,62 @@ async fn a_refused_socket_answers_with_the_status_of_the_server() {
 }
 
 #[tokio::test]
-async fn pairing_is_limited_to_the_deck_page_and_a_local_server() {
+async fn the_deck_page_shares_the_origin_of_t3_code() {
     let (_, running) = start().await;
-    let pair = format!("{}/api/pair-local", running.deck_origin);
-    let status = async |origin: Option<&str>| {
-        let mut request = http().post(&pair);
-        if let Some(origin) = origin {
-            request = request.header("origin", origin);
-        }
-        request.send().await.unwrap().status()
+    assert_eq!(running.deck_origin, running.proxy_origin);
+    assert_eq!(
+        running.deck_url,
+        format!("{}/__t3deck__/", running.deck_origin)
+    );
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let get = async |path: &str| {
+        let url = format!("{}{path}", running.deck_origin);
+        http.get(url).send().await.unwrap()
     };
-    assert_eq!(status(None).await, StatusCode::FORBIDDEN);
+    let redirect = get("/__t3deck__").await;
+    assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(redirect.headers()["location"], "/__t3deck__/");
+
+    let page = get("/__t3deck__/").await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let headers = page.headers().clone();
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
     assert_eq!(
-        status(Some(&running.proxy_origin)).await,
-        StatusCode::FORBIDDEN
+        headers["content-security-policy"],
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+         frame-src 'self'; frame-ancestors 'none'"
     );
-    assert_eq!(
-        status(Some(&running.deck_origin)).await,
-        StatusCode::CONFLICT
-    );
+    let html = page.text().await.unwrap();
+    assert_eq!(html.matches("<meta name=\"t3deck-token\"").count(), 1);
+    assert!(!html.contains(MARKER));
+}
+
+#[tokio::test]
+async fn paths_of_the_deck_never_reach_t3_code() {
+    let (_, running) = start().await;
+    let status = async |method, path: &str| {
+        let url = format!("{}{path}", running.deck_url);
+        http().request(method, url).send().await.unwrap().status()
+    };
+    for path in ["index.html", "unknown", "api/unknown", "assets/unknown.js"] {
+        assert_eq!(status(Method::GET, path).await, StatusCode::NOT_FOUND);
+    }
+    for path in ["", "api/state"] {
+        let status = status(Method::POST, path).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
 }
 
 #[tokio::test]
 async fn the_deck_publishes_its_state() {
     let (_, running) = start().await;
     let state: Value = http()
-        .get(format!("{}/api/state", running.deck_origin))
+        .get(format!("{}api/state", running.deck_url))
         .send()
         .await
         .unwrap()
@@ -277,7 +303,7 @@ async fn the_deck_publishes_its_state() {
     assert_eq!(state["proxyOrigin"], running.proxy_origin);
     assert_eq!(state["canPair"], false);
     let mut events = http()
-        .get(format!("{}/api/events", running.deck_origin))
+        .get(format!("{}api/events", running.deck_url))
         .send()
         .await
         .unwrap()

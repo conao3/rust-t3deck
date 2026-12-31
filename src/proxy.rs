@@ -1,4 +1,4 @@
-//! The reverse proxy that gives the T3 Code web UI an origin of its own.
+//! The reverse proxy that serves the T3 Code web UI on the origin of the deck page.
 
 use crate::bridge;
 use crate::headers::{
@@ -10,7 +10,7 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::ws::{self, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HOST, LAST_MODIFIED,
+    CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, LAST_MODIFIED,
     SEC_WEBSOCKET_PROTOCOL, TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -32,23 +32,17 @@ const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
 
 pub struct Proxy {
     pub upstream: Arc<Upstream>,
-    pub proxy_origin: String,
-    pub deck_origin: String,
+    pub origin: String,
     bridge: String,
     http: reqwest::Client,
 }
 
 impl Proxy {
-    pub fn new(
-        upstream: Arc<Upstream>,
-        proxy_origin: String,
-        deck_origin: String,
-    ) -> reqwest::Result<Self> {
+    pub fn new(upstream: Arc<Upstream>, origin: String) -> reqwest::Result<Self> {
         Ok(Self {
             upstream,
-            proxy_origin,
-            bridge: bridge::element(&deck_origin),
-            deck_origin,
+            bridge: bridge::element(&origin),
+            origin,
             http: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -60,15 +54,6 @@ impl Proxy {
     pub fn router(self) -> Router {
         Router::new().fallback(handle).with_state(Arc::new(self))
     }
-}
-
-/// Whether the request names this server. A website can point its own name at 127.0.0.1, and then
-/// the browser treats this server as part of that website.
-pub fn has_host(headers: &HeaderMap, origin: &str) -> bool {
-    headers
-        .get(HOST)
-        .and_then(|host| host.to_str().ok())
-        .is_some_and(|host| origin.strip_prefix("http://") == Some(host))
 }
 
 fn unavailable(message: &str) -> Response {
@@ -87,21 +72,13 @@ fn unavailable(message: &str) -> Response {
 }
 
 async fn handle(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
-    if !has_host(request.headers(), &proxy.proxy_origin) {
-        return (
-            StatusCode::FORBIDDEN,
-            format!("open {} instead\n", proxy.proxy_origin),
-        )
-            .into_response();
-    }
     let Some(upstream) = proxy.upstream.current() else {
         return unavailable("No running t3 serve was found.");
     };
     let upstream = origin_text(&upstream);
     let origins = Origins {
         upstream: &upstream,
-        proxy: &proxy.proxy_origin,
-        deck: &proxy.deck_origin,
+        proxy: &proxy.origin,
     };
     let upgrade = request
         .headers()

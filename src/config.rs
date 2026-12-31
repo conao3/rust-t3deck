@@ -21,7 +21,7 @@ pub struct Preferences {
     pub compact_rails: bool,
     /// Tiers whose width is the opposite of what `compactRails` asks for
     pub toggled_tiers: Vec<u32>,
-    /// The first choice for the port of the embedded T3 Code, used from the next start
+    /// The first choice for the port of the deck and the embedded T3 Code, used from the next start
     pub proxy_port: u16,
 }
 

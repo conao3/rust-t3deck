@@ -4,10 +4,10 @@ use t3deck::app::{self, Options};
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
-    // The runtime lives until the window closes and keeps both servers running.
+    // The runtime lives until the window closes and keeps the server running.
     let runtime = tokio::runtime::Runtime::new()?;
     let running = runtime.block_on(app::start(options))?;
-    let url = format!("{}/", running.deck_origin).parse()?;
+    let url = running.deck_url.parse()?;
     tauri::Builder::default()
         .setup(move |app| {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))

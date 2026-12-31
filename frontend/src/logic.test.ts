@@ -1,5 +1,5 @@
-import { describe, expect, test } from "vite-plus/test"
-import type { Group, Keybindings, Thread } from "./api.ts"
+import { describe, expect, test, vi } from "vite-plus/test"
+import { api, requestPairing, type Group, type Keybindings, type Thread } from "./api.ts"
 import { CONNECTIONS_PATH, hostAliases, threadOf, threadPath } from "./deck.ts"
 import { addGroup, hint, newGroup, placed, removeGroup, shiftGroup, updateGroup } from "./groups.ts"
 import { createInterceptor } from "./interceptor.js"
@@ -19,6 +19,25 @@ const event = (code: string, key: string, modifiers = "", fields: Fields = {}) =
   repeat: fields.repeat ?? false,
   isComposing: fields.isComposing ?? false,
   getModifierState: (name: string) => name === "AltGraph" && fields.altGraph === true,
+})
+
+test("every request carries the token of the page", async () => {
+  const send = vi.fn<typeof fetch>(async () =>
+    Response.json({ data: { templates: [] }, bootstrapUrl: "http://127.0.0.1:4774/?token=x" }),
+  )
+  vi.stubGlobal("fetch", send)
+  vi.stubGlobal("document", { querySelector: () => ({ content: "abc" }) })
+  await api.templates()
+  await requestPairing()
+  vi.unstubAllGlobals()
+  expect(send.mock.calls.map(([url]) => url)).toEqual([
+    "/__t3deck__/api/graphql",
+    "/__t3deck__/api/pair-local",
+  ])
+  for (const [, init] of send.mock.calls) {
+    expect(init?.method).toBe("POST")
+    expect(new Headers(init?.headers).get("x-t3deck-token")).toBe("abc")
+  }
 })
 
 const intercept = (captureMode = false) => {

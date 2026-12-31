@@ -106,8 +106,8 @@ fn start_server(options: Options, output: Output) -> Outcome {
         print(
             output,
             &[
-                ("DeckUrl", format!("{}/", running.deck_origin)),
-                ("ProxyUrl", format!("{}/", running.proxy_origin)),
+                ("DeckUrl", running.deck_url),
+                ("ProxyUrl", running.proxy_origin),
             ],
         )?;
         let mut terminate =

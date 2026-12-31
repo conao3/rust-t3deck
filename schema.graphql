@@ -350,7 +350,7 @@ type Preferences {
 	"""
 	toggledTiers: [Int!]!
 	"""
-	The first choice for the port of the embedded T3 Code, used from the next start
+	The first choice for the port of the deck and the embedded T3 Code, used from the next start
 	"""
 	proxyPort: Int!
 }
@@ -366,7 +366,7 @@ input PreferencesInput {
 	"""
 	toggledTiers: [Int!]!
 	"""
-	The first choice for the port of the embedded T3 Code, used from the next start
+	The first choice for the port of the deck and the embedded T3 Code, used from the next start
 	"""
 	proxyPort: Int!
 }
