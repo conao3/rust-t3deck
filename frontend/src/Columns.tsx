@@ -10,6 +10,7 @@ import {
 import type { ReactNode } from "react"
 import { Button, Menu, MenuItem, MenuTrigger, Popover } from "react-aria-components"
 import type { DeckState, GroupColumn, Indicator, Thread } from "./api.ts"
+import { hostAliases } from "./deck.ts"
 import { hint, placed } from "./groups.ts"
 import { IconButton } from "./ui.tsx"
 
@@ -145,6 +146,8 @@ function Groups(props: {
 
 type Target = { id: string; label: string }
 
+type OpenThread = Pick<Thread, "id" | "environmentId">
+
 const NOWHERE = "remove"
 
 function ThreadMenu(props: {
@@ -201,12 +204,14 @@ function ThreadMenu(props: {
 
 function Threads(props: {
   threads: Thread[]
+  /** Names of the hosts by environment id, when there are several */
+  aliases: ReadonlyMap<string, string> | null
   title: string
   hint: string | null
   isActive: boolean
-  openThread: string | null
+  openThread: OpenThread | null
   targets: Target[]
-  onOpen: (id: string) => void
+  onOpen: (thread: Thread) => void
   onMove: (threadId: string, groupId: string | null) => void
 }) {
   return (
@@ -216,7 +221,9 @@ function Threads(props: {
       </ColumnHeader>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {props.threads.map((thread, index) => {
-          const isOpen = thread.id === props.openThread
+          const isOpen =
+            thread.id === props.openThread?.id &&
+            thread.environmentId === props.openThread.environmentId
           return (
             <div
               key={thread.id}
@@ -228,7 +235,7 @@ function Threads(props: {
                 type="button"
                 title={thread.title}
                 aria-current={isOpen}
-                onClick={() => props.onOpen(thread.id)}
+                onClick={() => props.onOpen(thread)}
                 className={ROW}
               >
                 <Badge slot={index + 1} className="text-leaf" />
@@ -238,6 +245,14 @@ function Threads(props: {
                   className={`size-2 shrink-0 rounded-full ${INDICATORS[thread.indicator].className}`}
                 />
                 <span className="min-w-0 flex-1 truncate">{thread.title}</span>
+                {props.aliases && (
+                  <span
+                    title={thread.host}
+                    className="max-w-16 shrink-0 truncate rounded bg-line px-1 text-[10px] text-muted"
+                  >
+                    {props.aliases.get(thread.environmentId) ?? thread.host}
+                  </span>
+                )}
                 {thread.pinned && (
                   <Pin aria-label="Pinned" className="size-3 shrink-0 text-muted" />
                 )}
@@ -261,9 +276,9 @@ function Threads(props: {
 /** The sidebar: one column per tier and the threads of the selected group. */
 export function Columns(props: {
   state: DeckState
-  openThread: string | null
+  openThread: OpenThread | null
   onSelect: (tier: number, id: string) => void
-  onOpen: (id: string) => void
+  onOpen: (thread: Thread) => void
   onMove: (threadId: string, groupId: string | null) => void
   onToggleTier: (tier: number) => void
 }) {
@@ -293,6 +308,7 @@ export function Columns(props: {
       })}
       <Threads
         threads={state.threads}
+        aliases={state.hosts.length > 1 ? hostAliases(state.hosts) : null}
         title={selected ?? "Threads"}
         hint={hint(keybindings, 0)}
         isActive={state.focus > state.columns.length}

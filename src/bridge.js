@@ -28,6 +28,10 @@
   const interceptor = createInterceptor();
   let configured = false;
 
+  /* __T3DECK_OBSERVER__ */
+  // T3 Code opens its database and its sockets after this script, so it meets the hooks.
+  const observer = createHostObserver(window, post);
+
   window.addEventListener(
     "keydown",
     (event) => {
@@ -101,6 +105,8 @@
     const { type, path, shortcuts, prefix, columnNav, captureMode } = event.data ?? {};
     if (type === "t3deck:navigate" && typeof path === "string") navigate(path);
     if (type === "t3deck:config") {
+      // From now on the deck listens.
+      if (!configured) observer.start();
       configured = true;
       interceptor.configure({ shortcuts, prefix, columnNav, captureMode });
     }

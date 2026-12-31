@@ -1,4 +1,4 @@
-//! The projects and threads of the server, reduced to what the sidebar shows.
+//! The projects and threads of a host, reduced to what the sidebar shows.
 
 use async_graphql::{Enum, SimpleObject};
 use serde::Deserialize;
@@ -10,6 +10,10 @@ use t3wire::resume::model::{self as resume, Action, Cursor, Frame};
 pub struct Project {
     pub id: String,
     pub title: String,
+    /// The host of the project, set when the hosts are merged
+    #[graphql(skip)]
+    #[serde(skip)]
+    pub environment_id: String,
     #[graphql(skip)]
     #[serde(default, rename = "archivedAt")]
     archived_at: Option<String>,
@@ -17,10 +21,11 @@ pub struct Project {
 
 #[cfg(test)]
 impl Project {
-    pub fn new(id: &str, title: &str) -> Self {
+    pub fn new(environment_id: &str, id: &str, title: &str) -> Self {
         Self {
             id: id.into(),
             title: title.into(),
+            environment_id: environment_id.into(),
             archived_at: None,
         }
     }
@@ -107,26 +112,30 @@ impl Thread {
             Indicator::Idle
         }
     }
-
-    /// Pinned threads first, then the latest conversation.
-    fn order(&self) -> (bool, &str) {
-        (
-            self.pinned_at.is_some(),
-            self.latest_user_message_at
-                .as_deref()
-                .unwrap_or(&self.updated_at),
-        )
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRow {
     pub id: String,
+    /// The host of the thread and its label, set when the hosts are merged
+    pub environment_id: String,
+    pub host: String,
     pub project_id: String,
     pub title: String,
     pub indicator: Indicator,
     pub pinned: bool,
     pub settled: bool,
+    /// The time of the latest conversation. All hosts use UTC times in one ISO 8601 format
+    pub latest: String,
+}
+
+/// Pinned threads first, then the latest conversation.
+pub fn sort(threads: &mut [ThreadRow]) {
+    threads.sort_by(|a, b| {
+        (b.pinned, &b.latest)
+            .cmp(&(a.pinned, &a.latest))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// The state of `orchestration.subscribeShell` on one connection.
@@ -240,19 +249,26 @@ impl Shell {
 
     pub fn threads(&self, show_settled: bool) -> Vec<ThreadRow> {
         let shown = |thread: &&Thread| thread.is_listed() && (show_settled || !thread.is_settled());
-        let mut threads: Vec<&Thread> = self.threads.values().filter(shown).collect();
-        threads.sort_by(|a, b| b.order().cmp(&a.order()).then_with(|| a.id.cmp(&b.id)));
-        threads
-            .into_iter()
+        let threads = self.threads.values().filter(shown);
+        let mut threads: Vec<ThreadRow> = threads
             .map(|thread| ThreadRow {
                 id: thread.id.clone(),
+                environment_id: String::new(),
+                host: String::new(),
                 project_id: thread.project_id.clone(),
                 title: thread.title.clone(),
                 indicator: thread.indicator(),
                 pinned: thread.pinned_at.is_some(),
                 settled: thread.is_settled(),
+                latest: thread
+                    .latest_user_message_at
+                    .as_ref()
+                    .unwrap_or(&thread.updated_at)
+                    .clone(),
             })
-            .collect()
+            .collect();
+        sort(&mut threads);
+        threads
     }
 }
 

@@ -1,10 +1,10 @@
 <p align="center"><img src="docs/assets/banner.png" alt="t3deck: multi-tier nested sidebar deck for T3 Code" width="880"></p>
 <p align="center"><strong>Multi-tier nested sidebar deck for T3 Code</strong></p>
 <p align="center"><a href="https://github.com/conao3/rust-t3deck/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/conao3/rust-t3deck/ci.yml?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-t3deck" alt="License: Apache-2.0"></a> <a href="https://github.com/conao3/rust-t3deck/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-t3deck?style=flat" alt="GitHub stars"></a></p>
-<p align="center"><a href="#quick-start">Quick start</a> | <a href="#before-and-after">Before and after</a> | <a href="#groups">Groups</a> | <a href="#keybindings">Keybindings</a> | <a href="#settings">Settings</a> | <a href="#architecture">Architecture</a> | <a href="#verification">Verification</a> | <a href="#license">License</a></p>
+<p align="center"><a href="#quick-start">Quick start</a> | <a href="#hosts">Hosts</a> | <a href="#before-and-after">Before and after</a> | <a href="#groups">Groups</a> | <a href="#keybindings">Keybindings</a> | <a href="#settings">Settings</a> | <a href="#architecture">Architecture</a> | <a href="#verification">Verification</a> | <a href="#license">License</a></p>
 <h1>t3deck</h1>
 
-Running dozens of concurrent agent threads in [T3 Code](https://github.com/pingdotgg/t3code) quickly turns a single flat sidebar into a wall of scrolling. `t3deck` puts a nested sidebar with up to eight tiers (Miller columns) beside the real T3 Code Web UI from a single `t3 serve` instance, with configurable Emacs-style modifier shortcuts (`M-1`, `C-1`, `C-M-1`, and more) for instant keyboard switching across every level.
+Running dozens of concurrent agent threads in [T3 Code](https://github.com/pingdotgg/t3code) quickly turns a single flat sidebar into a wall of scrolling. `t3deck` puts a nested sidebar with up to eight tiers (Miller columns) beside the real T3 Code Web UI, with the threads of all your T3 Code hosts in one tree and configurable Emacs-style modifier shortcuts (`M-1`, `C-1`, `C-M-1`, and more) for instant keyboard switching across every level.
 
 The name comes from `t3` (T3 Code) + `deck` (a control deck or stream deck for switching across nested tiers of active agent threads). `t3deck` is an unofficial third-party project and is not affiliated with T3 Code or Ping Labs.
 
@@ -30,11 +30,22 @@ t3deck desktop start-app --server-url http://127.0.0.1:3774
 
 The first start shows a button that signs the embedded T3 Code in to your local server. `--auto-pair` does this without the button.
 
+## Hosts
+
+Every machine runs its own `t3 serve`. `t3deck` follows the local one, and shows the threads of every other host that the embedded T3 Code is connected to, for example over Tailscale or T3 Connect. The server button in the header shows the number of hosts and opens the connection settings of T3 Code, where you add, disable and remove them.
+
+- Threads of all hosts share one order: pinned ones first, then the latest conversation. With more than one host, every thread shows the name of its host.
+- Projects with the same title on several hosts form one group. Below a group for a host, only the threads of that host appear.
+- Opening a thread shows it on its own host.
+- Threads of a remote host follow live when T3 Code reaches it at an address of its own. Over T3 Connect or SSH alone, changes appear after up to 10 seconds.
+
+The credentials of the hosts stay in the embedded T3 Code, and `t3deck` never takes them.
+
 ## Before and after
 
 Before, every project, routine, sub-task, and ad-hoc chat lives in one flat sidebar, so jumping between areas of work means scrolling and hunting by eye.
 
-After, `t3deck` organizes threads from your single `t3 serve` into an arbitrary-depth tree combining automatic classification rules (title tags like `#job`, `#routine`, project, host, status) and manual custom groups. Press `M-1`..`M-9` to switch top groups, `C-M-1`..`C-M-9` for the groups below, and `C-1`..`C-9` to open a thread. The keys work in the sidebar and inside the T3 Code editor and terminal, and all other keys stay with T3 Code.
+After, `t3deck` organizes threads from all your hosts into an arbitrary-depth tree combining automatic classification rules (title tags like `#job`, `#routine`, project, host, status) and manual custom groups. Press `M-1`..`M-9` to switch top groups, `C-M-1`..`C-M-9` for the groups below, and `C-1`..`C-9` to open a thread. The keys work in the sidebar and inside the T3 Code editor and terminal, and all other keys stay with T3 Code.
 
 ## Groups
 
@@ -90,8 +101,9 @@ The settings are in `$XDG_CONFIG_HOME/t3deck/config.toml`, or in `~/.config/t3de
 
 ## Architecture
 
-- **Single `t3 serve` integration**: Streams live projects and threads over orchestration protocol 2 via [t3wire](https://github.com/conao3/rust-t3wire), while keeping all thread chat, diff review, approvals, and terminals handled by the real T3 Code Web UI.
-- **Dedicated local reverse proxy**: Runs an `axum` reverse proxy on a separate loopback port that proxies HTTP and WebSocket traffic to `t3 serve`, lets only the t3deck page embed it, rewrites its own origin for the session of T3 Code, and injects a small script that hides the built-in sidebar and forwards the configured shortcuts.
+- **Primary host**: Streams live projects and threads of the local `t3 serve` over orchestration protocol 2 via [t3wire](https://github.com/conao3/rust-t3wire), while keeping all thread chat, diff review, approvals, and terminals handled by the real T3 Code Web UI.
+- **Dedicated local reverse proxy**: Runs an `axum` reverse proxy on a separate loopback port that proxies HTTP and WebSocket traffic to `t3 serve`, lets only the t3deck page embed it, rewrites its own origin for the session of T3 Code, and injects a small script that hides the built-in sidebar, forwards the configured shortcuts and reports the remote hosts.
+- **Remote hosts**: The embedded T3 Code connects to them. The script reports only their names, projects and thread states to the local GraphQL API, which joins them with the primary host.
 - **Desktop + Web**: Built in Rust + Tauri 2 (single WebView) with a React 19 + TanStack + React Aria Components + Tailwind CSS v4 frontend and a local GraphQL API.
 
 ## Verification

@@ -18,7 +18,7 @@ import {
   type ButtonProps,
 } from "react-aria-components"
 
-const FOCUS =
+export const FOCUS =
   "outline-none data-[focus-visible]:outline-2 data-[focus-visible]:outline-offset-1 data-[focus-visible]:outline-tier"
 
 export function IconButton({ label, ...props }: ButtonProps & { label: string }) {

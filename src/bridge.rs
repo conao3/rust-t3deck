@@ -8,16 +8,18 @@ const SOURCE: &str = include_str!("bridge.js");
 /// The deck page imports the same file as a module.
 const INTERCEPTOR: &str = include_str!("../frontend/src/interceptor.js");
 
+/// The tests of the frontend import the same file as a module.
+const OBSERVER: &str = include_str!("../frontend/src/observer.js");
+
 /// The bridge element for a deck at `deck_origin`.
 pub fn element(deck_origin: &str) -> String {
     let origin = serde_json::to_string(deck_origin).expect("a JSON string");
-    format!(
-        "<script {MARKER}>{}</script>",
-        SOURCE.replace("\"__T3DECK_ORIGIN__\"", &origin).replace(
-            "/* __T3DECK_INTERCEPTOR__ */",
-            &INTERCEPTOR.replacen("export function", "function", 1),
-        )
-    )
+    let inline = |module: &str| module.replacen("export function", "function", 1);
+    let script = SOURCE
+        .replace("\"__T3DECK_ORIGIN__\"", &origin)
+        .replace("/* __T3DECK_INTERCEPTOR__ */", &inline(INTERCEPTOR))
+        .replace("/* __T3DECK_OBSERVER__ */", &inline(OBSERVER));
+    format!("<script {MARKER}>{script}</script>")
 }
 
 /// Puts `element` before every other script: at the start of `<head>`, or after the doctype when
@@ -75,6 +77,7 @@ mod tests {
         assert!(element.contains("\"http://127.0.0.1:4000\""));
         assert!(!element.contains("__T3DECK_"));
         assert!(element.contains("function createInterceptor"));
+        assert!(element.contains("function createHostObserver"));
         assert!(!element.contains("export "));
         assert_eq!(element.matches("</script>").count(), 1);
     }

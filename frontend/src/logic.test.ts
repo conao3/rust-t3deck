@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vite-plus/test"
-import type { Group, Keybindings } from "./api.ts"
-import { threadOf, threadPath } from "./deck.ts"
+import type { Group, Keybindings, Thread } from "./api.ts"
+import { CONNECTIONS_PATH, hostAliases, threadOf, threadPath } from "./deck.ts"
 import { addGroup, hint, newGroup, placed, removeGroup, shiftGroup, updateGroup } from "./groups.ts"
 import { createInterceptor } from "./interceptor.js"
 import vectors from "./key-vectors.json"
@@ -190,21 +190,66 @@ describe("hint", () => {
   })
 })
 
-describe("thread routes", () => {
-  const server = { url: "", environmentId: "env", label: null }
+const deckHost = (environmentId: string, label: string) => ({
+  environmentId,
+  label,
+  primary: false,
+  threadCount: 1,
+})
 
-  test("are built and read back", () => {
-    expect(threadPath(server, "a/b")).toBe("/env/a%2Fb")
-    expect(threadOf(server, "/env/a%2Fb")).toBe("a/b")
-    expect(threadPath({ ...server, environmentId: null }, "a")).toBeNull()
+describe("thread routes", () => {
+  const thread: Thread = {
+    id: "t1",
+    environmentId: "far",
+    host: "beta",
+    title: "",
+    indicator: "IDLE",
+    pinned: false,
+    settled: false,
+    groupId: null,
+  }
+  const state = { hosts: [deckHost("env", "alpha"), deckHost("far", "beta")], threads: [thread] }
+
+  test("name the host of the thread and are read back", () => {
+    for (const environmentId of ["env", "far"]) {
+      const path = threadPath(environmentId, "a/b")
+      expect(path).toBe(`/${environmentId}/a%2Fb`)
+      expect(threadOf(state, path)).toEqual({ environmentId, id: "a/b" })
+    }
+    expect(threadPath("", "a")).toBeNull()
+    expect(threadPath(null, "a")).toBeNull()
   })
 
-  test.each([null, "/", "/pair", "/other/a", "/env/a/b", "/env/%"])(
+  test("without a host show a thread of the deck", () => {
+    expect(threadOf(state, "/t1")).toMatchObject({ environmentId: "far", id: "t1" })
+  })
+
+  test.each([null, "/", "/pair", CONNECTIONS_PATH, "/other/a", "/env/a/b", "/env/%"])(
     "%s shows no thread",
     (path) => {
-      expect(threadOf(server, path)).toBeNull()
+      expect(threadOf(state, path)).toBeNull()
     },
   )
+
+  test.each([
+    [
+      ["dev-box-alpha", "dev-box-beta"],
+      ["alpha", "beta"],
+    ],
+    [
+      ["my-host", "my-host-2"],
+      ["host", "host-2"],
+    ],
+    [
+      ["alpha", "192.0.2.2"],
+      ["alpha", "192.0.2.2"],
+    ],
+    [["a-b"], ["a-b"]],
+    [[], []],
+  ])("the hosts %o are called %o", (labels, expected) => {
+    const aliases = hostAliases(labels.map((label) => deckHost(label, label)))
+    expect([...aliases.values()]).toEqual(expected)
+  })
 })
 
 describe("parseBridgeMessage", () => {
@@ -217,6 +262,15 @@ describe("parseBridgeMessage", () => {
     { type: "t3deck:key", stage, key: { ...key, altGraph: false } },
     { type: "t3deck:location", pathname: "/a" },
     { type: "t3deck:session", authenticated: false },
+    { type: "t3deck:hosts-sync", hosts: [] },
+    {
+      type: "t3deck:hosts-sync",
+      hosts: [
+        { environmentId: "a", label: "A", enabled: true, snapshotJson: "{}" },
+        { environmentId: "b", label: "", enabled: false, snapshotJson: null },
+      ],
+    },
+    { type: "t3deck:host-stream", environmentId: "a", itemsJson: ["{}"] },
   ])("accepts $type", (message) => {
     expect(parseBridgeMessage(message)).toEqual(message)
   })
@@ -230,7 +284,22 @@ describe("parseBridgeMessage", () => {
     { type: "t3deck:key", key },
     { type: "t3deck:key", stage: { awaiting: "SLOT", tier: 10 }, key },
     { type: "t3deck:key", stage, key: { code: 1, key: "x" } },
+    { type: "t3deck:hosts-sync" },
+    { type: "t3deck:hosts-sync", hosts: [{ environmentId: "", label: "A", enabled: true }] },
+    {
+      type: "t3deck:hosts-sync",
+      hosts: [{ environmentId: "a", label: "A", enabled: true, snapshotJson: null }, null],
+    },
+    { type: "t3deck:hosts-sync", hosts: [{ environmentId: "a", label: "A", enabled: true }] },
+    { type: "t3deck:host-stream", environmentId: "a", itemsJson: [{}] },
+    { type: "t3deck:host-stream", itemsJson: [] },
   ])("rejects %o", (data) => {
     expect(parseBridgeMessage(data)).toBeNull()
+  })
+
+  test("drops unknown fields of a host", () => {
+    const host = { environmentId: "a", label: "A", enabled: true, snapshotJson: null }
+    const data = { type: "t3deck:hosts-sync", hosts: [{ ...host, token: "secret" }], token: "x" }
+    expect(parseBridgeMessage(data)).toEqual({ type: "t3deck:hosts-sync", hosts: [host] })
   })
 })

@@ -61,6 +61,12 @@ fragment State on DeckState {
     environmentId
     label
   }
+  hosts {
+    environmentId
+    label
+    primary
+    threadCount
+  }
   projects {
     id
     title
@@ -78,6 +84,8 @@ fragment State on DeckState {
   }
   threads {
     id
+    environmentId
+    host
     title
     indicator
     pinned
@@ -170,6 +178,7 @@ mutation PressKey($stage: KeyStageInput!, $key: KeyInput!, $openThread: String) 
       ...Resolution
     }
     openThread
+    openEnvironmentId
     state {
       ...State
     }
@@ -186,6 +195,14 @@ mutation MoveThread($threadId: String!, $groupId: String) {
   moveThread(threadId: $threadId, groupId: $groupId) {
     ...State
   }
+}
+
+mutation SyncRemoteHosts($hosts: [RemoteHostInput!]!) {
+  syncRemoteHosts(hosts: $hosts)
+}
+
+mutation ApplyRemoteHostItems($environmentId: String!, $itemsJson: [String!]!) {
+  applyRemoteHostItems(environmentId: $environmentId, itemsJson: $itemsJson)
 }
 
 mutation SaveGroups($groups: [GroupInput!]!) {

@@ -225,6 +225,81 @@ async fn keybindings_are_checked_by_the_core() {
 }
 
 #[tokio::test]
+async fn remote_hosts_come_from_the_page() {
+    let page = Page::open().await;
+    let thread = |id: &str, minute: u32| {
+        json!({
+            "id": id, "projectId": format!("{id}-project"), "title": id, "status": "running",
+            "updatedAt": format!("2026-01-01T00:{minute:02}:00.000Z"),
+        })
+    };
+    let host = |id: &str, minute: u32| {
+        let snapshot = json!({
+            "snapshotSequence": 1, "threads": [thread(id, minute)],
+            "projects": [{"id": format!("{id}-project"), "title": "demo-app"}],
+        });
+        json!({"environmentId": id, "label": format!("{id}.lan"), "snapshotJson": snapshot.to_string()})
+    };
+    let hosts = json!({"hosts": [host("alpha", 1), host("beta", 2)]});
+    let synced = page.run("SyncRemoteHosts", hosts).await;
+    assert_eq!(synced["syncRemoteHosts"], true);
+    let state = page.state().await;
+    assert_eq!(
+        state["hosts"],
+        json!([
+            {"environmentId": "alpha", "label": "alpha.lan", "primary": false, "threadCount": 1},
+            {"environmentId": "beta", "label": "beta.lan", "primary": false, "threadCount": 1},
+        ])
+    );
+    assert_eq!(state["threads"][0]["environmentId"], "beta");
+    assert_eq!(state["threads"][0]["host"], "beta.lan");
+
+    let projects = page
+        .run("SelectItem", json!({"tier": 1, "id": "projects"}))
+        .await["selectItem"]
+        .take();
+    assert_eq!(titles(&projects["columns"][1]), ["demo-app"]);
+    assert_eq!(projects["columns"][1]["groups"][0]["count"], 2);
+    page.run("ApplyTemplate", json!({"template": "DEEP"})).await;
+    page.run("SelectItem", json!({"tier": 1, "id": "hosts"}))
+        .await;
+    let split = page
+        .run(
+            "SelectItem",
+            json!({"tier": 2, "id": "hosts/host:alpha.lan"}),
+        )
+        .await["selectItem"]
+        .take();
+    assert_eq!(titles(&split["columns"][1]), ["alpha.lan", "beta.lan"]);
+    assert_eq!(titles(&split["columns"][2]), ["demo-app"]);
+    assert_eq!(split["threads"].as_array().unwrap().len(), 1);
+
+    let stage = json!({"awaiting": "IDLE", "tier": 0});
+    let press = json!({"stage": stage, "key": key("Digit1", "C"), "openThread": null});
+    let pressed = page.run("PressKey", press).await["pressKey"].take();
+    assert_eq!(pressed["openThread"], "alpha");
+    assert_eq!(pressed["openEnvironmentId"], "alpha");
+
+    let update = json!({
+        "kind": "thread.updated", "sequence": 2, "location": "active", "thread": thread("new", 3),
+    });
+    let items = json!({"environmentId": "alpha", "itemsJson": [update.to_string(), "{", "7"]});
+    page.run("ApplyRemoteHostItems", items).await;
+    // Without a snapshot, a host keeps its threads. A host that is left out goes.
+    let kept = json!({"hosts": [{"environmentId": "alpha", "label": "gamma"}]});
+    page.run("SyncRemoteHosts", kept).await;
+    let state = page.state().await;
+    let hosts =
+        json!([{"environmentId": "alpha", "label": "gamma", "primary": false, "threadCount": 2}]);
+    assert_eq!(state["hosts"], hosts);
+    assert_eq!(page.stored().matches("alpha").count(), 0);
+
+    let foreign = page.request("SyncRemoteHosts", json!({"hosts": []}));
+    let foreign = foreign.header("origin", &page.running.proxy_origin);
+    assert_eq!(foreign.send().await.unwrap().status(), 403);
+}
+
+#[tokio::test]
 async fn only_the_deck_page_can_use_the_api() {
     let page = Page::open().await;
     for (origin, expected) in [

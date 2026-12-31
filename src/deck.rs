@@ -32,7 +32,8 @@ pub struct Deck {
     pub origin: String,
 }
 
-const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+/// The thread list of a remote host arrives in one request.
+const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
 impl Deck {
     pub fn router(self) -> Router {

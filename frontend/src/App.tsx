@@ -5,17 +5,19 @@ import {
   ListTree,
   PanelLeftClose,
   PanelLeftOpen,
+  Server,
   Settings as Gear,
 } from "lucide-react"
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
+import { Button } from "react-aria-components"
 import { api, requestPairing, type DeckState } from "./api.ts"
 import { Columns } from "./Columns.tsx"
-import { showState, threadOf, threadPath, useDeckState } from "./deck.ts"
+import { CONNECTIONS_PATH, showState, threadOf, threadPath, useDeckState } from "./deck.ts"
 import { createInterceptor, type KeyInput, type KeyStage } from "./interceptor.js"
 import { parseBridgeMessage } from "./protocol.ts"
 import { Settings, type KeyListener } from "./Settings.tsx"
 import { TreeEditor } from "./TreeEditor.tsx"
-import { ActionButton, IconButton } from "./ui.tsx"
+import { ActionButton, FOCUS, IconButton } from "./ui.tsx"
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
@@ -54,6 +56,7 @@ export function App() {
   const autoPaired = useRef(false)
   const [interceptor] = useState(createInterceptor)
   const keys = useRef(Promise.resolve())
+  const reports = useRef(Promise.resolve())
   const testers = useRef(new Set<KeyListener>())
   const [pathname, setPathname] = useState<string | null>(null)
   const [authenticated, setAuthenticated] = useState<boolean | null>(null)
@@ -72,9 +75,8 @@ export function App() {
   const apply = (change: Promise<DeckState>) =>
     void change.then(show, (error: unknown) => setFailure(errorText(error)))
 
-  const openThread = (id: string) => {
-    const path = state && threadPath(state.server, id)
-    if (!path) return
+  const navigate = (path: string) => {
+    if (!state) return
     if (pathname === null) {
       // The bridge has not reported yet, so nothing in the frame listens.
       setFrameUrl(state.proxyOrigin + path)
@@ -86,18 +88,22 @@ export function App() {
     }
     frame.current?.focus()
   }
+  const openThread = (environmentId: string | null, id: string) => {
+    const path = threadPath(environmentId, id)
+    if (path) navigate(path)
+  }
 
   const press = useEffectEvent(async (stage: KeyStage, key: KeyInput) => {
     try {
-      const current = threadOf(state?.server ?? null, pathname)
-      const pressed = await api.pressKey(stage, key, current)
+      const current = state && threadOf(state, pathname)
+      const pressed = await api.pressKey(stage, key, current?.id ?? null)
       const { notation, action, stage: next } = pressed.resolution
       setCaptured(`${notation}: ${action}`)
       setPending((notations) =>
         next.awaiting === "IDLE" ? [] : [...(stage.awaiting === "IDLE" ? [] : notations), notation],
       )
       show(pressed.state)
-      if (pressed.openThread) openThread(pressed.openThread)
+      if (pressed.openThread) openThread(pressed.openEnvironmentId, pressed.openThread)
     } catch (error) {
       setPending([])
       setFailure(errorText(error))
@@ -106,6 +112,13 @@ export function App() {
   /** Runs keys one after another, because each one can depend on the selection before it. */
   const enqueue = (stage: KeyStage, key: KeyInput) => {
     keys.current = keys.current.then(() => press(stage, key))
+  }
+
+  /** Forwards what T3 Code knows of its hosts one after another, because changes build on the ones before. */
+  const report = (send: () => Promise<void>) => {
+    reports.current = reports.current
+      .then(send)
+      .catch((error: unknown) => setFailure(errorText(error)))
   }
 
   const configureFrame = useEffectEvent(() => {
@@ -172,6 +185,17 @@ export function App() {
         break
       case "t3deck:session":
         setAuthenticated(message.authenticated)
+        break
+      case "t3deck:hosts-sync": {
+        // T3 Code does not connect to a disabled host.
+        const hosts = message.hosts
+          .filter(({ enabled }) => enabled)
+          .map(({ environmentId, label, snapshotJson }) => ({ environmentId, label, snapshotJson }))
+        report(() => api.syncRemoteHosts(hosts))
+        break
+      }
+      case "t3deck:host-stream":
+        report(() => api.applyRemoteHostItems(message.environmentId, message.itemsJson))
         break
       case undefined:
     }
@@ -244,7 +268,18 @@ export function App() {
             {isPairing ? "Pairing" : "Pair local t3 serve"}
           </ActionButton>
         )}
-        <span className="flex shrink-0">
+        <span className="flex shrink-0 items-center">
+          <span title="T3 Code connections (add or manage hosts)">
+            <Button
+              aria-label={`T3 Code connections, hosts: ${state?.hosts.length ?? 0}`}
+              isDisabled={!state}
+              onPress={() => navigate(CONNECTIONS_PATH)}
+              className={`flex h-6 items-center gap-1 rounded px-1 text-muted tabular-nums data-[hovered]:bg-line data-[hovered]:text-text data-[disabled]:opacity-30 ${FOCUS}`}
+            >
+              <Server aria-hidden className="size-4" />
+              {state?.hosts.length ?? 0}
+            </Button>
+          </span>
           <IconButton label="Edit groups" isDisabled={!state} onPress={() => setDialog("tree")}>
             <ListTree aria-hidden className="size-4" />
           </IconButton>
@@ -257,10 +292,10 @@ export function App() {
         {state && !isHidden && (
           <Columns
             state={state}
-            openThread={threadOf(state.server, pathname)}
+            openThread={threadOf(state, pathname)}
             onSelect={(tier, id) => apply(api.selectItem(tier, id))}
-            onOpen={(id) => {
-              openThread(id)
+            onOpen={({ environmentId, id }) => {
+              openThread(environmentId, id)
               apply(api.selectItem(0, id))
             }}
             onMove={(threadId, groupId) => apply(api.moveThread(threadId, groupId))}

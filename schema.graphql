@@ -11,7 +11,7 @@ type Config {
 }
 
 """
-The connection to `t3 serve`.
+The connection to the primary host.
 """
 type Connection {
 	status: ConnectionStatus!
@@ -37,6 +37,13 @@ type DeckState {
 	canPair: Boolean!
 	connection: Connection!
 	server: Server
+	"""
+	The primary host, then the hosts that the embedded T3 Code is connected to, by label
+	"""
+	hosts: [Host!]!
+	"""
+	Projects of several hosts with the same title appear once
+	"""
 	projects: [Project!]!
 	"""
 	The group columns, from tier 1
@@ -142,6 +149,22 @@ enum GroupKind {
 	Shows the threads that the user put there
 	"""
 	MANUAL
+}
+
+"""
+A host whose threads the deck shows.
+"""
+type Host {
+	environmentId: String!
+	"""
+	What host rules compare and host groups are named after. Every host has its own
+	"""
+	label: String!
+	"""
+	Whether this is the server that the deck follows itself
+	"""
+	primary: Boolean!
+	threadCount: Int!
 }
 
 enum Indicator {
@@ -287,6 +310,20 @@ type Mutation {
 	Moves a thread to a manual group, or out of every manual group without one
 	"""
 	moveThread(threadId: String!, groupId: String): DeckState!
+	"""
+	Replaces the hosts that the embedded T3 Code is connected to besides the primary one
+	"""
+	syncRemoteHosts(hosts: [RemoteHostInput!]!): Boolean!
+	"""
+	Applies items of `orchestration.subscribeShell` to a remote host. Unknown hosts and items are
+	ignored
+	"""
+	applyRemoteHostItems(		environmentId: String!,
+		"""
+		One JSON text for every item
+		"""
+		itemsJson: [String!]!
+	): Boolean!
 	saveGroups(groups: [GroupInput!]!): SaveResult!
 	"""
 	Replaces the tree, with its manual assignments
@@ -349,6 +386,10 @@ type PressedKey {
 	The thread that the page opens
 	"""
 	openThread: String
+	"""
+	The host of that thread
+	"""
+	openEnvironmentId: String
 	state: DeckState!
 }
 
@@ -390,6 +431,19 @@ type Rejection {
 	problems: [String!]!
 }
 
+"""
+A host that the embedded T3 Code is connected to.
+"""
+input RemoteHostInput {
+	environmentId: String!
+	label: String!
+	"""
+	The JSON text of a shell snapshot with `snapshotSequence`, `projects` and `threads`. Without
+	one, the host keeps the threads that it has
+	"""
+	snapshotJson: String
+}
+
 type Rule {
 	kind: RuleKind!
 	"""
@@ -425,7 +479,7 @@ enum RuleKind {
 	"""
 	PROJECT
 	"""
-	The label of the T3 Code server
+	The label of the host
 	"""
 	HOST
 	"""
@@ -439,7 +493,7 @@ enum RuleKind {
 union SaveResult = DeckState | Rejection
 
 """
-The connected `t3 serve`.
+The `t3 serve` that the deck follows itself, the primary host.
 """
 type Server {
 	url: String!
@@ -490,6 +544,15 @@ type TemplateInfo {
 
 type Thread {
 	id: String!
+	"""
+	The host of the thread, which is a part of its route in T3 Code. Empty while the environment
+	of the primary host is unknown
+	"""
+	environmentId: String!
+	"""
+	The label of the host
+	"""
+	host: String!
 	title: String!
 	indicator: Indicator!
 	pinned: Boolean!

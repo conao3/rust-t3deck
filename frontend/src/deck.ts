@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { useEffect } from "react"
-import { api, type DeckState } from "./api.ts"
+import { api, type DeckState, type Host, type Thread } from "./api.ts"
 
 const STATE = ["state"]
 
@@ -32,21 +32,50 @@ export function useDeckState(): DeckState | null {
   return useQuery({ queryKey: STATE, queryFn: api.state, staleTime: Infinity }).data ?? null
 }
 
-/** The route of a thread in the T3 Code web UI. */
-export function threadPath(server: DeckState["server"], id: string): string | null {
-  if (!server?.environmentId) return null
-  return `/${encodeURIComponent(server.environmentId)}/${encodeURIComponent(id)}`
+/** The page of T3 Code that adds and manages hosts. */
+export const CONNECTIONS_PATH = "/settings/connections"
+
+/** The route of a thread in the T3 Code web UI, or null while its host is unknown. */
+export function threadPath(environmentId: string | null, id: string): string | null {
+  if (!environmentId) return null
+  return `/${encodeURIComponent(environmentId)}/${encodeURIComponent(id)}`
 }
 
-/** The thread that a route of T3 Code shows. */
-export function threadOf(server: DeckState["server"], pathname: string | null): string | null {
-  const [, environment, thread, ...rest] = (pathname ?? "").split("/")
-  if (!server?.environmentId || !environment || !thread || rest.length > 0) return null
+type Shown = Pick<DeckState, "hosts" | "threads">
+
+/** The thread of the deck that a route of T3 Code shows. */
+export function threadOf(
+  { hosts, threads }: Shown,
+  pathname: string | null,
+): Pick<Thread, "id" | "environmentId"> | null {
   try {
-    return decodeURIComponent(environment) === server.environmentId
-      ? decodeURIComponent(thread)
-      : null
+    const [first, second, ...rest] = (pathname ?? "").split("/").slice(1).map(decodeURIComponent)
+    if (!first || rest.length > 0) return null
+    // A route without a host only counts when the deck shows a thread with this id.
+    if (!second) return threads.find(({ id }) => id === first) ?? null
+    const isKnown = hosts.some(({ environmentId }) => environmentId === first)
+    return isKnown ? { environmentId: first, id: second } : null
   } catch {
     return null
   }
+}
+
+/** Short names of the hosts by environment id: `alpha` and `beta` for `my-alpha` and `my-beta`. */
+export function hostAliases(hosts: Host[]): Map<string, string> {
+  const names = hosts.map(({ label }) => label.split("-"))
+  const shortest = Math.min(...names.map((parts) => parts.length))
+  let shared = 0
+  while (
+    hosts.length > 1 &&
+    shared < shortest - 1 &&
+    names.every((parts) => parts[shared] === names[0]?.[shared])
+  ) {
+    shared += 1
+  }
+  return new Map(
+    hosts.map(({ environmentId, label }) => [
+      environmentId,
+      label.split("-").slice(shared).join("-") || label,
+    ]),
+  )
 }

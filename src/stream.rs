@@ -1,9 +1,11 @@
-//! Follows the thread list of the server and publishes it to the deck.
+//! Follows the thread list of the primary host, joins it with the remote hosts, and publishes the
+//! result to the deck.
 
 use crate::config::Config;
 use crate::graph::{
     Connection as Link, ConnectionStatus, DeckSchema, DeckState, PressedKey, Thread, state_text,
 };
+use crate::hosts::{Merged, Primary, RemoteHostInput, Remotes};
 use crate::keys::model::{Action, Direction, Target};
 use crate::keys::{KeyInput, KeyStage, Keybindings, press};
 use crate::shell::Shell;
@@ -12,7 +14,7 @@ use crate::tree::{self, assignments};
 use crate::upstream::{Upstream, origin_text};
 use async_graphql::SimpleObject;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -29,7 +31,7 @@ const LAST_BACKOFF: Duration = Duration::from_secs(15);
 /// Busy servers send many updates per second, and each publication carries the whole list.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The connected `t3 serve`.
+/// The `t3 serve` that the deck follows itself, the primary host.
 #[derive(Debug, Clone, Default, SimpleObject)]
 pub struct Server {
     pub url: String,
@@ -53,6 +55,8 @@ struct State {
     link: Link,
     server: Option<Server>,
     shell: Shell,
+    /// The hosts that the embedded T3 Code reports
+    remotes: Remotes,
     config: Config,
     /// `--show-settled` or `--no-show-settled`, until the user changes the setting
     show_settled: Option<bool>,
@@ -73,19 +77,32 @@ impl State {
         config
     }
 
-    fn tree(&self) -> tree::model::Tree {
+    fn environment_id(&self) -> Option<&str> {
+        self.server.as_ref()?.environment_id.as_deref()
+    }
+
+    fn merged(&self) -> Merged {
+        let primary = Primary {
+            environment_id: self.environment_id().unwrap_or_default(),
+            label: self.server.as_ref().map_or("", Server::host),
+            shell: &self.shell,
+        };
+        Merged::new(&primary, &self.remotes, self.shows_settled())
+    }
+
+    fn tree(&self, merged: &Merged) -> tree::model::Tree {
         tree::tree(
             &self.config.groups,
-            &self.shell.projects(),
-            &self.shell.threads(self.shows_settled()),
-            self.server.as_ref().map_or("", Server::host),
+            &merged.projects,
+            &merged.threads,
+            &merged.hosts,
         )
     }
 
     /// Moves the cursor and returns the thread to open.
-    fn navigate(&mut self, current: Option<String>, step: Move) -> Option<String> {
+    fn navigate(&mut self, merged: &Merged, current: Option<String>, step: Move) -> Option<String> {
         let cursor = self.cursor.clone();
-        let (cursor, open) = tree::model::navigate(self.tree(), cursor, current, step);
+        let (cursor, open) = tree::model::navigate(self.tree(merged), cursor, current, step);
         self.cursor = cursor;
         self.revision += 1;
         open
@@ -115,7 +132,7 @@ pub struct Settings {
     pub show_settled: Option<bool>,
 }
 
-/// The state of the deck: the threads of the server, the settings and the selection.
+/// The state of the deck: the threads of all hosts, the settings and the selection.
 pub struct Feed {
     pub proxy_origin: String,
     pub auto_pair: bool,
@@ -140,6 +157,7 @@ impl Feed {
             link: link(ConnectionStatus::Connecting, None),
             server: None,
             shell: Shell::default(),
+            remotes: Remotes::default(),
             config: settings.config,
             show_settled: settings.show_settled,
             cursor: tree::top(),
@@ -167,19 +185,19 @@ impl Feed {
     }
 
     pub fn state(&self) -> DeckState {
-        self.render(&self.lock())
+        let state = self.lock();
+        self.render(&state, state.merged())
     }
 
     pub fn keybindings(&self) -> Keybindings {
         self.lock().config.keybindings.clone()
     }
 
-    fn render(&self, state: &State) -> DeckState {
-        let columns = tree::columns(state.tree(), &state.cursor);
+    fn render(&self, state: &State, merged: Merged) -> DeckState {
+        let columns = tree::columns(state.tree(&merged), &state.cursor);
         let assigned = assignments(&state.config.groups);
-        let mut rows: std::collections::HashMap<String, _> = state
-            .shell
-            .threads(state.shows_settled())
+        let mut rows: std::collections::HashMap<String, _> = merged
+            .threads
             .into_iter()
             .map(|row| (row.id.clone(), row))
             .collect();
@@ -188,6 +206,8 @@ impl Feed {
             Some(Thread {
                 group_id: assigned.get(row.id.as_str()).map(|id| id.to_string()),
                 id: row.id,
+                environment_id: row.environment_id,
+                host: row.host,
                 title: row.title,
                 indicator: row.indicator,
                 pinned: row.pinned,
@@ -201,7 +221,8 @@ impl Feed {
             can_pair: self.upstream.local().is_some(),
             connection: state.link.clone(),
             server: state.server.clone(),
-            projects: state.shell.projects(),
+            hosts: merged.hosts,
+            projects: tree::logical_projects(merged.projects),
             threads: threads.collect(),
             columns: columns.groups,
             focus: columns.focus,
@@ -244,21 +265,26 @@ impl Feed {
                 Direction::Child => Move::Child,
             }),
         };
+        let merged = state.merged();
         let open_thread = step.and_then(|step| {
             self.publish_now();
-            state.navigate(current, step)
+            state.navigate(&merged, current, step)
         });
         Ok(PressedKey {
             resolution,
+            open_environment_id: open_thread
+                .as_deref()
+                .and_then(|id| merged.environment_of(id)),
             open_thread,
-            state: self.render(&state),
+            state: self.render(&state, merged),
         })
     }
 
     /// Selects a group by its id, which stays right when the list changed since the page drew it.
     pub fn select(&self, tier: u32, id: &str) -> DeckState {
         let mut state = self.lock();
-        let columns = tree::columns(state.tree(), &state.cursor);
+        let merged = state.merged();
+        let columns = tree::columns(state.tree(&merged), &state.cursor);
         let slot = |index: usize| (index as u64 + 1).into();
         let step = if tier == 0 {
             let found = columns.threads.iter().position(|thread| thread == id);
@@ -273,10 +299,27 @@ impl Feed {
             })
         };
         if let Some(step) = step {
-            state.navigate(None, step);
+            state.navigate(&merged, None, step);
             self.publish_now();
         }
-        self.render(&state)
+        self.render(&state, merged)
+    }
+
+    /// Replaces the remote hosts by those that the embedded T3 Code is connected to.
+    pub fn sync_remote_hosts(&self, hosts: Vec<RemoteHostInput>) {
+        self.update(|state| {
+            let primary = state.environment_id().map(str::to_string);
+            state.remotes.sync(hosts, primary.as_deref());
+        });
+    }
+
+    /// Applies live items to a remote host. Those of an unknown host are ignored.
+    pub fn apply_remote_items(&self, environment_id: &str, items: Vec<Value>) {
+        self.update(|state| {
+            if let Some(host) = state.remotes.get_mut(environment_id) {
+                host.apply(items);
+            }
+        });
     }
 
     /// Changes the settings and stores them. A change that cannot be stored has no effect.
@@ -305,7 +348,7 @@ impl Feed {
             std::mem::replace(shown, next) != next
         });
         self.publish_now();
-        Ok(self.render(&state))
+        Ok(self.render(&state, state.merged()))
     }
 
     pub async fn publish_once(&self, schema: &DeckSchema) {
@@ -561,6 +604,64 @@ mod tests {
         assert_eq!(projects.columns[1].title.as_deref(), Some("Projects"));
         let state = feed.select(0, "c");
         assert_eq!(state.focus, 3);
+    }
+
+    #[test]
+    fn threads_of_every_host_open_on_their_host() {
+        let directory = tempfile::tempdir().unwrap();
+        let feed = feed(&directory);
+        feed.update(|state| {
+            state.server = Some(Server {
+                url: "http://127.0.0.1:1".into(),
+                environment_id: Some("alpha-id".into()),
+                label: Some("alpha".into()),
+                ..Server::default()
+            });
+        });
+        let host = |id: &str, thread: &str| RemoteHostInput {
+            environment_id: id.into(),
+            label: "beta".into(),
+            snapshot_json: Some(
+                json!({
+                    "snapshotSequence": 1,
+                    "projects": [{"id": "other", "title": "deck"}],
+                    "threads": [{
+                        "id": thread, "projectId": "other", "title": thread, "status": "completed",
+                        "updatedAt": "2026-01-01T00:02:30.000Z",
+                    }],
+                })
+                .to_string(),
+            ),
+        };
+        feed.sync_remote_hosts(vec![host("beta-id", "r"), host("alpha-id", "stale")]);
+        let state = feed.state();
+        assert_eq!(ids(&state), ["a", "r", "b", "c"]);
+        assert_eq!(state.projects.len(), 1);
+        let hosts: Vec<_> = state
+            .hosts
+            .iter()
+            .map(|host| (host.label.as_str(), host.primary, host.thread_count))
+            .collect();
+        assert_eq!(hosts, [("alpha", true, 3), ("beta", false, 1)]);
+
+        let open = |slot| {
+            let pressed = feed.press(KeyStage::IDLE, &digit(slot, true, false), None);
+            let pressed = pressed.unwrap();
+            (pressed.open_thread, pressed.open_environment_id)
+        };
+        assert_eq!(open(2), (Some("r".into()), Some("beta-id".into())));
+        assert_eq!(open(3), (Some("b".into()), Some("alpha-id".into())));
+        assert_eq!(open(9), (None, None));
+
+        let removed =
+            json!({"kind": "thread.removed", "sequence": 2, "location": "active", "threadId": "r"});
+        feed.apply_remote_items("alpha-id", vec![removed.clone()]);
+        feed.apply_remote_items("unknown", vec![removed.clone()]);
+        assert_eq!(ids(&feed.state()), ["a", "r", "b", "c"]);
+        feed.apply_remote_items("beta-id", vec![removed]);
+        assert_eq!(ids(&feed.state()), ["a", "b", "c"]);
+        feed.sync_remote_hosts(vec![]);
+        assert_eq!(feed.state().hosts.len(), 1);
     }
 
     #[test]

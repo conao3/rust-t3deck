@@ -1,14 +1,16 @@
 # AGENTS.md
 
-`t3deck` is a Rust and Tauri 2 desktop deck for one [T3 Code](https://github.com/pingdotgg/t3code) server (`t3 serve`). A sidebar with up to eight nested tiers (Miller columns) and Emacs-style keybindings stands beside the real T3 Code web UI.
+`t3deck` is a Rust and Tauri 2 desktop deck for [T3 Code](https://github.com/pingdotgg/t3code). It shows the threads of the local server (`t3 serve`) and of every host that the embedded T3 Code is connected to. A sidebar with up to eight nested tiers (Miller columns) and Emacs-style keybindings stands beside the real T3 Code web UI.
 
 ## Architecture
 
-- **One `t3 serve`**: switching between servers is out of scope.
+- **Hosts**: every host runs one `t3 serve`. The deck follows the primary host itself, and learns the remote hosts and their threads from the embedded T3 Code, which owns their connections and credentials. Switching the primary host is out of scope.
 - **Deck server** (`src/deck.rs`, `127.0.0.1:<port>`): the React page (`rust-embed`), the GraphQL API (`/api/graphql`), the live state (`/api/state`, and `/api/events` as server-sent events) and `POST /api/pair-local`.
 - **Reverse proxy** (`src/proxy.rs`, `src/headers.rs`, `127.0.0.1:<proxy_port>`): gives the embedded T3 Code an origin of its own, relays HTTP and WebSocket traffic, and injects the bridge.
-- **Bridge** (`src/bridge.js`): hides the sidebar of T3 Code, forwards configured keys, and navigates with `postMessage`.
-- **Feed** (`src/stream.rs`): one state for the threads (over `t3wire`), the settings and the selection. Every change raises `revision`, and a page drops an older state that arrives late.
+- **Bridge** (`src/bridge.js`): hides the sidebar of T3 Code, forwards configured keys, reports the remote hosts, and navigates with `postMessage`.
+- **Observer** (`frontend/src/observer.js`, a part of the bridge): reads the hosts and their stored thread lists from the IndexedDB `t3code:connection-runtime`, follows writes to its `catalog` and `shell` stores, and follows `orchestration.subscribeShell` on the sockets to remote hosts. The page forwards both with the mutations `syncRemoteHosts` and `applyRemoteHostItems`, one after another.
+- **Hosts** (`src/hosts.rs`): the remote hosts, in memory only, and the merge of all hosts into one list of threads, projects and labels.
+- **Feed** (`src/stream.rs`): one state for the threads (those of the primary host over `t3wire`), the settings and the selection. Every change raises `revision`, and a page drops an older state that arrives late.
 - **Settings** (`src/config.rs`): one TOML file, replaced in one step. A file that cannot be read stops the start and is never overwritten.
 - **Frontend** (`frontend/`): React 19, TanStack Query, React Aria Components, Tailwind CSS v4 and `lucide-react`, built with `vite-plus` (`vp`), pnpm and Node 26.
 
@@ -18,6 +20,11 @@
 - `POST /api/pair-local` needs the origin of the deck page and a loopback server. `/api/graphql` refuses every foreign `Origin`.
 - `frontend/src/api.graphql` holds every operation. The live state is the answer of its `State` query, so events and answers have one shape.
 - `frontend/src/interceptor.js` decides which keys leave a page. The deck page imports it, and `src/bridge.rs` inlines it into the bridge, so it must stay plain JavaScript with one `export function`. It never decides what a key does.
+- `frontend/src/observer.js` is inlined the same way, into one scope with `interceptor.js` and `src/bridge.js`, so their top-level names must differ. The catalog of T3 Code holds credentials, and socket addresses carry tickets: build every message from named fields, never read `credentials` or `remoteDpopTokens`, and never report or log an address. An error in it must not reach T3 Code.
+- T3 Code loads a thread list over HTTP and receives only later changes on the socket, and it stores the list up to 10 seconds late. So a remote host shows nothing before its first stored list, and `RemoteHost` repeats recent live items on every stored list.
+- Live changes need a socket whose origin is a `wsBaseUrl` in the profiles of T3 Code. Hosts that are only reachable over T3 Connect or SSH have none, and follow the stored lists.
+- A thread belongs to the first host that lists its id, with the primary host first. Labels of hosts are unique, because host groups and host rules use them. The route of a thread is `/<environment id>/<thread id>`.
+- Projects of several hosts with the same title (ASCII case ignored) share one key, `title:<title>`, and projects of one host never do. `tree` in `src/tree.rs` turns the id in a project rule into that key, so the Lean core sees keys only.
 - Without `--proxy-port`, the port of the settings (4774 at first) is used, or a free port while it is taken. Browsers keep the session and the settings of T3 Code per origin. An explicit port is used or the start fails.
 - Verify GUI changes on a headless desktop (`sellaite`), never on the active `DISPLAY`.
 - This is an unofficial third-party tool. Do not include logos or trademarks of T3 Code.

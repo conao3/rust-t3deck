@@ -1,11 +1,12 @@
 //! Groups: which threads a group shows, the columns of the sidebar and keyboard movement.
 
+use crate::hosts::Host;
 use crate::number;
 use crate::shell::{Indicator, Project, ThreadRow};
 use async_graphql::{Enum, InputObject, SimpleObject};
 use model::{Cursor, Kind, Problem, Status, Tree, Value};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 leanfran::lean! {
     /// The verified group tree. Groups are a flat list with parent ids.
@@ -1339,7 +1340,7 @@ pub enum RuleKind {
     Title,
     /// The title or the id of the project
     Project,
-    /// The label of the T3 Code server
+    /// The label of the host
     Host,
     /// One of `input`, `working`, `failed`, `done` and `idle`
     Status,
@@ -1568,42 +1569,94 @@ pub fn assignments(groups: &[Group]) -> HashMap<&str, &str> {
     assigned
 }
 
+/// The key of the group of every project. Hosts that work on the same project give it different ids,
+/// so projects of several hosts with the same title share a key. Projects of one host never do. The
+/// prefix keeps a key apart from ids and from the titles that project rules compare.
+fn project_keys(projects: &[Project]) -> Vec<String> {
+    let mut titled = HashSet::new();
+    let keys = projects.iter().map(|project| {
+        let title = project.title.trim().to_ascii_lowercase();
+        if title.is_empty() || !titled.insert((project.environment_id.as_str(), title.clone())) {
+            project.id.clone()
+        } else {
+            format!("title:{title}")
+        }
+    });
+    keys.collect()
+}
+
+/// One project for every key.
+pub fn logical_projects(projects: Vec<Project>) -> Vec<Project> {
+    let mut known = HashSet::new();
+    let keys = project_keys(&projects);
+    let projects = projects.into_iter().zip(keys);
+    projects
+        .filter(|(_, key)| known.insert(key.clone()))
+        .map(|(project, _)| project)
+        .collect()
+}
+
 /// What the groups choose from.
-pub fn tree(groups: &[Group], projects: &[Project], threads: &[ThreadRow], host: &str) -> Tree {
-    let titles: HashMap<&str, &str> = projects
+pub fn tree(groups: &[Group], projects: &[Project], threads: &[ThreadRow], hosts: &[Host]) -> Tree {
+    let keys = project_keys(projects);
+    let known: HashMap<(&str, &str), (&str, &str)> = projects
         .iter()
-        .map(|project| (project.id.as_str(), project.title.as_str()))
+        .zip(&keys)
+        .map(|(project, key)| {
+            (
+                (project.environment_id.as_str(), project.id.as_str()),
+                (key.as_str(), project.title.as_str()),
+            )
+        })
         .collect();
+    let mut groups = flat(groups);
+    for group in &mut groups {
+        // A rule with an id means the project on every host.
+        if let Kind::Auto {
+            rule: model::Rule::Project { name },
+        } = &mut group.kind
+            && let Some(index) = projects.iter().position(|project| project.id == *name)
+        {
+            name.clone_from(&keys[index]);
+        }
+    }
     let value = |key: &str, label: &str| Value {
         key: key.to_string(),
         label: label.to_string(),
     };
     Tree {
-        groups: flat(groups),
+        groups,
         projects: projects
             .iter()
-            .map(|project| value(&project.id, &project.title))
+            .zip(&keys)
+            .map(|(project, key)| value(key, &project.title))
             .collect(),
-        hosts: vec![value(host, host)],
+        hosts: hosts
+            .iter()
+            .map(|host| value(&host.label, &host.label))
+            .collect(),
         threads: threads
             .iter()
-            .map(|thread| model::Thread {
-                id: thread.id.clone(),
-                title: thread.title.clone(),
-                project: thread.project_id.clone(),
-                project_title: titles
-                    .get(thread.project_id.as_str())
-                    .map_or(thread.project_id.clone(), |title| title.to_string()),
-                host: host.to_string(),
-                status: match thread.indicator {
-                    Indicator::Input => Status::Input,
-                    Indicator::Working => Status::Working,
-                    Indicator::Failed => Status::Failed,
-                    Indicator::Done => Status::Done,
-                    Indicator::Idle => Status::Idle,
-                },
-                pinned: thread.pinned,
-                settled: thread.settled,
+            .map(|thread| {
+                let id = thread.project_id.as_str();
+                let project = known.get(&(thread.environment_id.as_str(), id));
+                let (project, project_title) = *project.unwrap_or(&(id, id));
+                model::Thread {
+                    id: thread.id.clone(),
+                    title: thread.title.clone(),
+                    project: project.to_string(),
+                    project_title: project_title.to_string(),
+                    host: thread.host.clone(),
+                    status: match thread.indicator {
+                        Indicator::Input => Status::Input,
+                        Indicator::Working => Status::Working,
+                        Indicator::Failed => Status::Failed,
+                        Indicator::Done => Status::Done,
+                        Indicator::Idle => Status::Idle,
+                    },
+                    pinned: thread.pinned,
+                    settled: thread.settled,
+                }
             })
             .collect(),
     }
@@ -1689,17 +1742,29 @@ mod tests {
     fn row(id: &str, project: &str, title: &str, indicator: Indicator) -> ThreadRow {
         ThreadRow {
             id: id.into(),
+            environment_id: "helm-id".into(),
+            host: "helm".into(),
             project_id: project.into(),
             title: title.into(),
             indicator,
             pinned: id == "pinned",
             settled: id == "settled",
+            latest: String::new(),
+        }
+    }
+
+    fn host(label: &str) -> Host {
+        Host {
+            environment_id: format!("{label}-id"),
+            label: label.into(),
+            primary: label == "helm",
+            thread_count: 0,
         }
     }
 
     fn sample(groups: &[Group]) -> Tree {
         let projects = [("p", "Deck"), ("q", "Site"), ("empty", "Empty")]
-            .map(|(id, title)| Project::new(id, title));
+            .map(|(id, title)| Project::new("helm-id", id, title));
         let threads = [
             row("a", "p", "Fix keys #job", Indicator::Working),
             row("b", "q", "Nightly #Routine", Indicator::Idle),
@@ -1707,15 +1772,19 @@ mod tests {
             row("pinned", "gone", "Notes", Indicator::Done),
             row("settled", "q", "Old", Indicator::Failed),
         ];
-        tree(groups, &projects, &threads, "helm")
+        tree(groups, &projects, &threads, &[host("helm")])
     }
 
     fn shown(groups: &[Group], path: &[&str]) -> (Vec<String>, String) {
+        shown_in(sample(groups), path)
+    }
+
+    fn shown_in(tree: Tree, path: &[&str]) -> (Vec<String>, String) {
         let cursor = Cursor {
             path: path.iter().map(|id| id.to_string()).collect(),
             focus: 1u64.into(),
         };
-        let columns = columns(sample(groups), &cursor);
+        let columns = columns(tree, &cursor);
         let titles = columns.groups.iter().map(|column| {
             let titles = column.groups.iter().zip(1..).map(|(group, slot)| {
                 let mark = if column.selected == Some(slot) {
@@ -1782,7 +1851,7 @@ mod tests {
             )
         );
         assert_eq!(
-            shown(&default, &["projects", "projects/project:q"]),
+            shown(&default, &["projects", "projects/project:title:site"]),
             (
                 vec![
                     "All:5 *Projects:5 #routine:1 Focus:0 Unassigned:5".to_string(),
@@ -1795,8 +1864,8 @@ mod tests {
         let path = [
             "hosts",
             "hosts/host:helm",
-            "hosts/host:helm/project:p",
-            "hosts/host:helm/project:p/status:working",
+            "hosts/host:helm/project:title:deck",
+            "hosts/host:helm/project:title:deck/status:working",
         ];
         let (columns, threads) = shown(&deep, &path);
         assert_eq!(columns.len(), 4);
@@ -1808,12 +1877,71 @@ mod tests {
         assert_eq!(
             shown(
                 &Template::Workspace.groups(),
-                &["projects", "projects/project:p"]
+                &["projects", "projects/project:title:deck"]
             )
             .0
             .len(),
             3
         );
+    }
+
+    /// Two hosts that both have a project `Deck`. The other host has two of them.
+    fn two_hosts(groups: &[Group]) -> Tree {
+        let projects = [
+            Project::new("helm-id", "p", "Deck"),
+            Project::new("helm-id", "q", "Site"),
+            Project::new("mast-id", "r", " deck"),
+            Project::new("mast-id", "s", "Deck"),
+            Project::new("mast-id", "t", ""),
+        ];
+        let mast = |id: &str, project: &str, indicator| ThreadRow {
+            environment_id: "mast-id".into(),
+            host: "mast".into(),
+            ..row(id, project, id, indicator)
+        };
+        let threads = [
+            mast("d", "r", Indicator::Working),
+            row("a", "p", "a", Indicator::Idle),
+            mast("e", "s", Indicator::Idle),
+            row("b", "q", "b", Indicator::Idle),
+            mast("f", "t", Indicator::Idle),
+        ];
+        tree(groups, &projects, &threads, &[host("helm"), host("mast")])
+    }
+
+    #[test]
+    fn projects_with_one_title_join_across_hosts() {
+        let default = Template::Default.groups();
+        let deck = ["projects", "projects/project:title:deck"];
+        let (columns, threads) = shown_in(two_hosts(&default), &deck);
+        assert_eq!(columns[1], "*Deck:2 Site:1 Deck:1 :1");
+        assert_eq!(threads, "d a");
+        let deep = Template::Deep.groups();
+        let mast = [
+            "hosts",
+            "hosts/host:mast",
+            "hosts/host:mast/project:title:deck",
+        ];
+        let (columns, threads) = shown_in(two_hosts(&deep), &mast);
+        assert_eq!(columns[1], "helm:2 *mast:3");
+        assert_eq!(columns[2], "*Deck:1 Deck:1 :1");
+        assert_eq!(columns[3], "Needs input:0 Working:1 Failed:0 Done:0 Idle:0");
+        assert_eq!(threads, "d");
+    }
+
+    #[test]
+    fn rules_reach_every_host() {
+        for (kind, value, expected) in [
+            // An id means its project on all hosts, and a title every project that has it.
+            (RuleKind::Project, "p", "d a"),
+            (RuleKind::Project, "r", "d a"),
+            (RuleKind::Project, "s", "e"),
+            (RuleKind::Project, "deck", "a e"),
+            (RuleKind::Host, "Mast", "d e f"),
+        ] {
+            let tree = two_hosts(&ruled(kind, value));
+            assert_eq!(shown_in(tree, &[]).1, expected, "{kind:?} {value}");
+        }
     }
 
     #[test]
@@ -1845,8 +1973,14 @@ mod tests {
         assert_eq!(go(group(1, 2), None), ("projects".into(), 1, None));
         assert_eq!(go(group(2, 9), None), ("projects".into(), 1, None));
         assert_eq!(go(Move::Child, None).1, 2);
-        assert_eq!(go(Move::Next, None).0, "projects projects/project:p");
-        assert_eq!(go(Move::Next, None).0, "projects projects/project:q");
+        assert_eq!(
+            go(Move::Next, None).0,
+            "projects projects/project:title:deck"
+        );
+        assert_eq!(
+            go(Move::Next, None).0,
+            "projects projects/project:title:site"
+        );
         assert_eq!(go(Move::Child, None).1, 3);
         assert_eq!(go(Move::Next, Some("b")).2, Some("settled".into()));
         assert_eq!(go(Move::Previous, Some("b")).2, Some("b".into()));

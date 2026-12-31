@@ -48,8 +48,17 @@ export type Preferences = {
   proxyPort: number
 }
 
+/** A host whose threads the deck shows. The primary one comes first. */
+export type Host = { environmentId: string; label: string; primary: boolean; threadCount: number }
+
+/** A host of the embedded T3 Code. Without a snapshot, the deck keeps the threads it has. */
+export type RemoteHost = { environmentId: string; label: string; snapshotJson: string | null }
+
 export type Thread = {
   id: string
+  environmentId: string
+  /** The label of the host */
+  host: string
   title: string
   indicator: Indicator
   pinned: boolean
@@ -72,6 +81,7 @@ export type DeckState = {
   canPair: boolean
   connection: { status: "CONNECTING" | "LIVE" | "ERROR"; message: string | null }
   server: { url: string; environmentId: string | null; label: string | null } | null
+  hosts: Host[]
   projects: { id: string; title: string }[]
   columns: GroupColumn[]
   threads: Thread[]
@@ -147,13 +157,25 @@ export const api = {
   pressKey: async (stage: KeyStage, key: KeyInput, openThread: string | null) =>
     (
       await run<{
-        pressKey: { resolution: KeyResolution; openThread: string | null; state: DeckState }
+        pressKey: {
+          resolution: KeyResolution
+          openThread: string | null
+          openEnvironmentId: string | null
+          state: DeckState
+        }
       }>("PressKey", { stage, key, openThread })
     ).pressKey,
   selectItem: async (tier: number, id: string) =>
     (await run<{ selectItem: DeckState }>("SelectItem", { tier, id })).selectItem,
   moveThread: async (threadId: string, groupId: string | null) =>
     (await run<{ moveThread: DeckState }>("MoveThread", { threadId, groupId })).moveThread,
+  /** The live state brings the result of these two. */
+  syncRemoteHosts: async (hosts: RemoteHost[]) => {
+    await run("SyncRemoteHosts", { hosts })
+  },
+  applyRemoteHostItems: async (environmentId: string, itemsJson: string[]) => {
+    await run("ApplyRemoteHostItems", { environmentId, itemsJson })
+  },
   saveGroups: async (groups: Group[]) =>
     accepted((await run<{ saveGroups: SaveResult }>("SaveGroups", { groups })).saveGroups),
   saveKeybindings: async (keybindings: Keybindings) =>

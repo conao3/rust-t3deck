@@ -83,6 +83,7 @@ let
         ../frontend/src/api.graphql
         ../frontend/src/interceptor.js
         ../frontend/src/key-vectors.json
+        ../frontend/src/observer.js
         ../src
         ../tests
       ]

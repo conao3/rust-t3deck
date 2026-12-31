@@ -1,3 +1,4 @@
+import type { RemoteHost } from "./api.ts"
 import type { KeyInput, KeyStage } from "./interceptor.js"
 
 /** Messages of the bridge script in `src/bridge.js`. */
@@ -7,6 +8,11 @@ export type BridgeMessage =
   | { type: "t3deck:prefix-cancel" }
   | { type: "t3deck:location"; pathname: string }
   | { type: "t3deck:session"; authenticated: boolean }
+  | { type: "t3deck:hosts-sync"; hosts: ReportedHost[] }
+  | { type: "t3deck:host-stream"; environmentId: string; itemsJson: string[] }
+
+/** A host in the settings of the embedded T3 Code. */
+export type ReportedHost = RemoteHost & { enabled: boolean }
 
 type Fields = Record<string, unknown>
 
@@ -36,6 +42,15 @@ function parseKey(value: unknown): KeyInput | null {
   }
 }
 
+function parseHost(value: unknown): ReportedHost | null {
+  if (!isFields(value)) return null
+  const { environmentId, label, enabled, snapshotJson } = value
+  if (typeof environmentId !== "string" || !environmentId || typeof label !== "string") return null
+  if (typeof enabled !== "boolean") return null
+  if (snapshotJson !== null && typeof snapshotJson !== "string") return null
+  return { environmentId, label, enabled, snapshotJson }
+}
+
 export function parseBridgeMessage(data: unknown): BridgeMessage | null {
   if (!isFields(data)) return null
   switch (data["type"]) {
@@ -55,6 +70,19 @@ export function parseBridgeMessage(data: unknown): BridgeMessage | null {
       return typeof data["authenticated"] === "boolean"
         ? { type: "t3deck:session", authenticated: data["authenticated"] }
         : null
+    case "t3deck:hosts-sync": {
+      if (!Array.isArray(data["hosts"])) return null
+      const hosts = data["hosts"].map(parseHost)
+      // The list replaces the known hosts, so a part of it would remove the others.
+      return hosts.every((host) => host !== null) ? { type: "t3deck:hosts-sync", hosts } : null
+    }
+    case "t3deck:host-stream": {
+      const { environmentId, itemsJson } = data
+      if (typeof environmentId !== "string" || !Array.isArray(itemsJson)) return null
+      return itemsJson.every((item) => typeof item === "string")
+        ? { type: "t3deck:host-stream", environmentId, itemsJson }
+        : null
+    }
     default:
       return null
   }

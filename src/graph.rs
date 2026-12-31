@@ -1,6 +1,7 @@
 //! The GraphQL API of the deck page.
 
 use crate::config::{Config, Template};
+use crate::hosts::{Host, RemoteHostInput};
 use crate::keys::{
     KeyInput, KeyResolution, KeyStage, Keybindings, KeybindingsCheck, Os, Shortcuts, press,
 };
@@ -25,7 +26,7 @@ pub enum ConnectionStatus {
     Error,
 }
 
-/// The connection to `t3 serve`.
+/// The connection to the primary host.
 #[derive(Debug, Clone, SimpleObject)]
 pub struct Connection {
     pub status: ConnectionStatus,
@@ -35,6 +36,11 @@ pub struct Connection {
 #[derive(Debug, Clone, SimpleObject)]
 pub struct Thread {
     pub id: String,
+    /// The host of the thread, which is a part of its route in T3 Code. Empty while the environment
+    /// of the primary host is unknown
+    pub environment_id: String,
+    /// The label of the host
+    pub host: String,
     pub title: String,
     pub indicator: Indicator,
     pub pinned: bool,
@@ -53,6 +59,9 @@ pub struct DeckState {
     pub can_pair: bool,
     pub connection: Connection,
     pub server: Option<Server>,
+    /// The primary host, then the hosts that the embedded T3 Code is connected to, by label
+    pub hosts: Vec<Host>,
+    /// Projects of several hosts with the same title appear once
     pub projects: Vec<Project>,
     /// The group columns, from tier 1
     pub columns: Vec<GroupColumn>,
@@ -82,6 +91,8 @@ pub struct PressedKey {
     pub resolution: KeyResolution,
     /// The thread that the page opens
     pub open_thread: Option<String>,
+    /// The host of that thread
+    pub open_environment_id: Option<String>,
     pub state: DeckState,
 }
 
@@ -210,6 +221,32 @@ impl Mutation {
             Ok(())
         });
         Ok(edited?)
+    }
+
+    /// Replaces the hosts that the embedded T3 Code is connected to besides the primary one
+    async fn sync_remote_hosts(
+        &self,
+        context: &Context<'_>,
+        hosts: Vec<RemoteHostInput>,
+    ) -> Result<bool> {
+        feed(context)?.sync_remote_hosts(hosts);
+        Ok(true)
+    }
+
+    /// Applies items of `orchestration.subscribeShell` to a remote host. Unknown hosts and items are
+    /// ignored
+    async fn apply_remote_host_items(
+        &self,
+        context: &Context<'_>,
+        environment_id: String,
+        #[graphql(desc = "One JSON text for every item")] items_json: Vec<String>,
+    ) -> Result<bool> {
+        let items = items_json
+            .iter()
+            .filter_map(|text| serde_json::from_str(text).ok())
+            .collect();
+        feed(context)?.apply_remote_items(&environment_id, items);
+        Ok(true)
     }
 
     async fn save_groups(&self, context: &Context<'_>, groups: Vec<Group>) -> Result<SaveResult> {

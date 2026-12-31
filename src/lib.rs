@@ -1,4 +1,4 @@
-//! `t3deck` shows the T3 Code web UI of one `t3 serve` next to a multi-tier sidebar.
+//! `t3deck` shows the T3 Code web UI next to a multi-tier sidebar with the threads of all its hosts.
 
 pub mod app;
 pub mod bridge;
@@ -6,6 +6,7 @@ pub mod config;
 pub mod deck;
 pub mod graph;
 pub mod headers;
+pub mod hosts;
 pub mod keys;
 pub mod pair;
 pub mod proxy;
