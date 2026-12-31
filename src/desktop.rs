@@ -1,0 +1,21 @@
+//! The desktop window: one WebView on the page that `server start-server` also serves.
+
+use t3deck::app::{self, Options};
+use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+pub fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
+    // The runtime lives until the window closes and keeps both servers running.
+    let runtime = tokio::runtime::Runtime::new()?;
+    let running = runtime.block_on(app::start(options))?;
+    let url = format!("{}/", running.deck_origin).parse()?;
+    tauri::Builder::default()
+        .setup(move |app| {
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
+                .title("t3deck")
+                .inner_size(1440.0, 900.0)
+                .build()?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())?;
+    Ok(())
+}

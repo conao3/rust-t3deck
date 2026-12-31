@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The deck page is served over HTTP and calls no Tauri command",
+  "windows": ["main"],
+  "permissions": []
+}

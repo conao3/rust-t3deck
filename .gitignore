@@ -10,3 +10,4 @@
 /.direnv/
 *.swp
 .DS_Store
+/gen/

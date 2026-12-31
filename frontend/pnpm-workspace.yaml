@@ -1,0 +1,13 @@
+packages: []
+runtimeOnFail: ignore
+pmOnFail: ignore
+supportedArchitectures:
+  os:
+    - current
+  cpu:
+    - current
+  libc:
+    - current
+    - musl
+overrides:
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.5000
