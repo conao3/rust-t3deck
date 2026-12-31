@@ -10,17 +10,19 @@ export default defineConfig({
   server: {
     proxy: { "/api": { target: deck, changeOrigin: true, headers: { origin: deck } } },
   },
-  build: { target: "es2023" },
+  // The page loads from the same machine, so one file is fine.
+  build: { target: "es2023", chunkSizeWarningLimit: 1000 },
   fmt: {
     semi: false,
     singleQuote: false,
     trailingComma: "all",
     sortPackageJson: false,
-    ignorePatterns: ["dist/**"],
+    ignorePatterns: ["dist/**", "src/key-vectors.json"],
   },
   lint: {
     ignorePatterns: ["dist/**"],
     categories: { correctness: "error", suspicious: "warn" },
+    rules: { "no-underscore-dangle": ["warn", { allow: ["__typename"] }] },
     options: { typeAware: true, typeCheck: true },
   },
   test: { include: ["src/**/*.test.ts"], maxWorkers: 2 },

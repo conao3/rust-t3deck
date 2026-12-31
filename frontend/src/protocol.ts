@@ -1,33 +1,59 @@
-import type { KeyInput } from "./shortcuts.ts"
+import type { KeyInput, KeyStage } from "./interceptor.js"
 
 /** Messages of the bridge script in `src/bridge.js`. */
 export type BridgeMessage =
-  | ({ type: "t3deck:shortcut" } & KeyInput)
+  | { type: "t3deck:ready" }
+  | { type: "t3deck:key"; stage: KeyStage; key: KeyInput }
+  | { type: "t3deck:prefix-cancel" }
   | { type: "t3deck:location"; pathname: string }
   | { type: "t3deck:session"; authenticated: boolean }
 
+type Fields = Record<string, unknown>
+
+const isFields = (value: unknown): value is Fields => typeof value === "object" && value !== null
+
+function parseStage(value: unknown): KeyStage | null {
+  if (!isFields(value)) return null
+  const { awaiting, tier } = value
+  if (awaiting !== "IDLE" && awaiting !== "TIER" && awaiting !== "SLOT") return null
+  return typeof tier === "number" && Number.isInteger(tier) && tier >= 0 && tier <= 9
+    ? { awaiting, tier }
+    : null
+}
+
+function parseKey(value: unknown): KeyInput | null {
+  if (!isFields(value)) return null
+  const { code, key, ctrl, alt, shift, meta, altGraph } = value
+  if (typeof code !== "string" || typeof key !== "string") return null
+  return {
+    code,
+    key,
+    ctrl: ctrl === true,
+    alt: alt === true,
+    shift: shift === true,
+    meta: meta === true,
+    altGraph: altGraph === true,
+  }
+}
+
 export function parseBridgeMessage(data: unknown): BridgeMessage | null {
-  if (typeof data !== "object" || data === null || !("type" in data)) return null
-  const message = data as Record<string, unknown>
-  switch (message["type"]) {
-    case "t3deck:shortcut":
-      return typeof message["code"] === "string"
-        ? {
-            type: "t3deck:shortcut",
-            code: message["code"],
-            ctrlKey: message["ctrlKey"] === true,
-            altKey: message["altKey"] === true,
-            shiftKey: message["shiftKey"] === true,
-            metaKey: message["metaKey"] === true,
-          }
-        : null
+  if (!isFields(data)) return null
+  switch (data["type"]) {
+    case "t3deck:ready":
+    case "t3deck:prefix-cancel":
+      return { type: data["type"] }
+    case "t3deck:key": {
+      const stage = parseStage(data["stage"])
+      const key = parseKey(data["key"])
+      return stage && key ? { type: "t3deck:key", stage, key } : null
+    }
     case "t3deck:location":
-      return typeof message["pathname"] === "string"
-        ? { type: "t3deck:location", pathname: message["pathname"] }
+      return typeof data["pathname"] === "string"
+        ? { type: "t3deck:location", pathname: data["pathname"] }
         : null
     case "t3deck:session":
-      return typeof message["authenticated"] === "boolean"
-        ? { type: "t3deck:session", authenticated: message["authenticated"] }
+      return typeof data["authenticated"] === "boolean"
+        ? { type: "t3deck:session", authenticated: data["authenticated"] }
         : null
     default:
       return null

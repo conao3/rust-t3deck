@@ -1,107 +1,79 @@
-import { Folder, Keyboard, Layers, Link2, Pin } from "lucide-react"
-import { useEffect, useEffectEvent, useRef, useState } from "react"
-import { requestPairing, useDeckState, type Indicator, type Thread } from "./deck.ts"
-import { ALL, buildGroups, threadPath, type Group } from "./groups.ts"
+import { useQueryClient } from "@tanstack/react-query"
+import {
+  Keyboard,
+  Link2,
+  ListTree,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Settings as Gear,
+} from "lucide-react"
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react"
+import { api, requestPairing, type DeckState } from "./api.ts"
+import { Columns } from "./Columns.tsx"
+import { showState, threadOf, threadPath, useDeckState } from "./deck.ts"
+import { createInterceptor, type KeyInput, type KeyStage } from "./interceptor.js"
 import { parseBridgeMessage } from "./protocol.ts"
-import { matchShortcut, shortcutLabel, type KeyInput } from "./shortcuts.ts"
+import { Settings, type KeyListener } from "./Settings.tsx"
+import { TreeEditor } from "./TreeEditor.tsx"
+import { ActionButton, IconButton } from "./ui.tsx"
 
-const INDICATORS: Record<Indicator, { label: string; className: string }> = {
-  input: { label: "Needs input", className: "bg-tier" },
-  working: { label: "Working", className: "bg-leaf animate-pulse motion-reduce:animate-none" },
-  failed: { label: "Failed", className: "bg-alert" },
-  done: { label: "Done", className: "bg-text" },
-  idle: { label: "Idle", className: "border border-muted/60" },
-}
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
-function Badge({ slot, className }: { slot: number; className: string }) {
+function Status({ state }: { state: DeckState | null }) {
+  const connection = state?.connection ?? { status: "CONNECTING" as const, message: null }
+  const color = { LIVE: "bg-leaf", CONNECTING: "bg-tier", ERROR: "bg-alert" }[connection.status]
+  const text = {
+    LIVE: `${state?.server?.label ?? "t3 serve"} at ${state?.server?.url}`,
+    CONNECTING: "Connecting to t3 serve",
+    ERROR: connection.message ?? "No connection",
+  }[connection.status]
   return (
-    <span className={`w-4 shrink-0 text-center font-mono text-[11px] ${className}`}>
-      {slot <= 9 ? slot : ""}
+    <span className="flex min-w-0 shrink items-center gap-2" role="status" title={text}>
+      <span aria-hidden className={`size-2 shrink-0 rounded-full ${color}`} />
+      <span className="truncate text-muted">{text}</span>
     </span>
   )
 }
 
-const ROW =
-  "flex w-full items-center gap-2 px-2 py-1.5 text-left hover:bg-line/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-tier aria-[current=true]:bg-line"
-
-function GroupColumn(props: { groups: Group[]; active: string; onSelect: (group: Group) => void }) {
+function Breadcrumb({ state }: { state: DeckState | null }) {
+  const titles = (state?.columns ?? []).flatMap((column) => {
+    const group = column.selected ? column.groups[column.selected - 1] : undefined
+    return group ? [group.title] : []
+  })
   return (
-    <nav aria-label="Groups" className="w-40 shrink-0 overflow-y-auto border-r border-line">
-      {props.groups.map((group, index) => (
-        <button
-          key={group.id}
-          type="button"
-          className={ROW}
-          aria-current={group.id === props.active}
-          onClick={() => props.onSelect(group)}
-        >
-          <Badge slot={index + 1} className="text-tier" />
-          {group.id === ALL ? (
-            <Layers aria-hidden className="size-3.5 shrink-0 text-muted" />
-          ) : (
-            <Folder aria-hidden className="size-3.5 shrink-0 text-muted" />
-          )}
-          <span className="min-w-0 flex-1 truncate">{group.title}</span>
-          <span className="text-[11px] text-muted tabular-nums">{group.threads.length}</span>
-        </button>
-      ))}
-    </nav>
-  )
-}
-
-function ThreadColumn(props: {
-  threads: Thread[]
-  isActive: (thread: Thread) => boolean
-  onSelect: (thread: Thread) => void
-}) {
-  return (
-    <nav aria-label="Threads" className="w-64 shrink-0 overflow-y-auto border-r border-line">
-      {props.threads.map((thread, index) => (
-        <button
-          key={thread.id}
-          type="button"
-          className={ROW}
-          title={thread.title}
-          aria-current={props.isActive(thread)}
-          onClick={() => props.onSelect(thread)}
-        >
-          <Badge slot={index + 1} className="text-leaf" />
-          <span
-            role="img"
-            aria-label={INDICATORS[thread.indicator].label}
-            className={`size-2 shrink-0 rounded-full ${INDICATORS[thread.indicator].className}`}
-          />
-          <span className="min-w-0 flex-1 truncate">{thread.title}</span>
-          {thread.pinned && <Pin aria-label="Pinned" className="size-3 shrink-0 text-muted" />}
-        </button>
-      ))}
-      {props.threads.length === 0 && (
-        <p className="p-3 text-muted">No open threads in this group.</p>
-      )}
-    </nav>
+    <span aria-label="Selected groups" className="min-w-0 truncate font-medium">
+      {titles.join(" / ")}
+    </span>
   )
 }
 
 export function App() {
+  const client = useQueryClient()
   const state = useDeckState()
   const frame = useRef<HTMLIFrameElement>(null)
   const autoPaired = useRef(false)
-  const [activeGroup, setActiveGroup] = useState(ALL)
+  const [interceptor] = useState(createInterceptor)
+  const keys = useRef(Promise.resolve())
+  const testers = useRef(new Set<KeyListener>())
   const [pathname, setPathname] = useState<string | null>(null)
   const [authenticated, setAuthenticated] = useState<boolean | null>(null)
   const [captured, setCaptured] = useState<string | null>(null)
+  const [pending, setPending] = useState<string[]>([])
   const [frameUrl, setFrameUrl] = useState<string | null>(null)
-  const [pairing, setPairing] = useState<{ busy: boolean; error: string | null }>({
-    busy: false,
-    error: null,
-  })
+  const [dialog, setDialog] = useState<"tree" | "settings" | null>(null)
+  const [isHidden, setIsHidden] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [isPairing, setIsPairing] = useState(false)
 
-  const groups = buildGroups(state?.projects ?? [], state?.threads ?? [])
-  const group = groups.find((candidate) => candidate.id === activeGroup) ?? groups[0]
-  const threads = group?.threads ?? []
+  const show = (next: DeckState) => {
+    setFailure(null)
+    showState(client, next)
+  }
+  const apply = (change: Promise<DeckState>) =>
+    void change.then(show, (error: unknown) => setFailure(errorText(error)))
 
-  const openThread = (thread: Thread) => {
-    const path = state && threadPath(state.server, thread)
+  const openThread = (id: string) => {
+    const path = state && threadPath(state.server, id)
     if (!path) return
     if (pathname === null) {
       // The bridge has not reported yet, so nothing in the frame listens.
@@ -115,119 +87,186 @@ export function App() {
     frame.current?.focus()
   }
 
-  const handleKey = (input: KeyInput, source: "sidebar" | "T3 Code"): boolean => {
-    const shortcut = matchShortcut(input)
-    if (!shortcut) return false
-    setCaptured(`${shortcutLabel(shortcut)} from ${source}`)
-    if (shortcut.modifier === "M-") {
-      const target = groups[shortcut.slot - 1]
-      if (target) setActiveGroup(target.id)
-    } else if (shortcut.modifier === "C-") {
-      const target = threads[shortcut.slot - 1]
-      if (target) openThread(target)
+  const press = useEffectEvent(async (stage: KeyStage, key: KeyInput) => {
+    try {
+      const current = threadOf(state?.server ?? null, pathname)
+      const pressed = await api.pressKey(stage, key, current)
+      const { notation, action, stage: next } = pressed.resolution
+      setCaptured(`${notation}: ${action}`)
+      setPending((notations) =>
+        next.awaiting === "IDLE" ? [] : [...(stage.awaiting === "IDLE" ? [] : notations), notation],
+      )
+      show(pressed.state)
+      if (pressed.openThread) openThread(pressed.openThread)
+    } catch (error) {
+      setPending([])
+      setFailure(errorText(error))
     }
-    // C-M- belongs to the second tier, which has no column yet.
-    return true
+  })
+  /** Runs keys one after another, because each one can depend on the selection before it. */
+  const enqueue = (stage: KeyStage, key: KeyInput) => {
+    keys.current = keys.current.then(() => press(stage, key))
   }
 
+  const configureFrame = useEffectEvent(() => {
+    if (!state) return
+    const { digits, prefix, moves } = state.shortcuts
+    const captureMode = dialog === "settings"
+    interceptor.configure({ shortcuts: digits, prefix, columnNav: moves, captureMode: false })
+    frame.current?.contentWindow?.postMessage(
+      { type: "t3deck:config", shortcuts: digits, prefix, columnNav: moves, captureMode },
+      state.proxyOrigin,
+    )
+  })
+  const shortcuts = JSON.stringify(state?.shortcuts)
+  useEffect(() => configureFrame(), [shortcuts, dialog])
+
   const pair = async () => {
-    setPairing({ busy: true, error: null })
+    setIsPairing(true)
     try {
       const url = await requestPairing()
       setAuthenticated(null)
       setFrameUrl(url)
-      setPairing({ busy: false, error: null })
+      setFailure(null)
     } catch (error) {
-      setPairing({ busy: false, error: error instanceof Error ? error.message : String(error) })
+      setFailure(errorText(error))
     }
+    setIsPairing(false)
   }
+  const pairOnce = useEffectEvent(() => void pair())
+  const autoPair = state?.autoPair ?? false
+  const canPair = state?.canPair ?? false
+  // The session and the local server are reported in any order.
+  useEffect(() => {
+    if (authenticated !== false || !autoPair || !canPair || autoPaired.current) return
+    autoPaired.current = true
+    pairOnce()
+  }, [authenticated, autoPair, canPair])
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.getModifierState("AltGraph") || !matchShortcut(event)) return
+    if (dialog) return
+    const taken = interceptor.handle(event)
+    if (!taken) return
     event.preventDefault()
     event.stopImmediatePropagation()
-    if (!event.repeat) handleKey(event, "sidebar")
+    if (taken.key) enqueue(taken.stage, taken.key)
   })
 
   const onMessage = useEffectEvent((event: MessageEvent<unknown>) => {
     if (event.source !== frame.current?.contentWindow || event.origin !== state?.proxyOrigin) return
     const message = parseBridgeMessage(event.data)
-    if (message?.type === "t3deck:shortcut") handleKey(message, "T3 Code")
-    if (message?.type === "t3deck:location") setPathname(message.pathname)
-    if (message?.type === "t3deck:session") {
-      setAuthenticated(message.authenticated)
-      if (!message.authenticated && state.autoPair && state.canPair && !autoPaired.current) {
-        autoPaired.current = true
-        void pair()
-      }
+    switch (message?.type) {
+      case "t3deck:ready":
+        configureFrame()
+        break
+      case "t3deck:location":
+        setPathname(message.pathname)
+        configureFrame()
+        break
+      case "t3deck:key":
+        if (dialog === "settings") for (const test of testers.current) test(message.key)
+        else if (!dialog) enqueue(message.stage, message.key)
+        break
+      case "t3deck:prefix-cancel":
+        setPending([])
+        break
+      case "t3deck:session":
+        setAuthenticated(message.authenticated)
+        break
+      case undefined:
     }
   })
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => onKeyDown(event)
     const message = (event: MessageEvent<unknown>) => onMessage(event)
+    // The other page starts its own prefix sequence.
+    const blur = () => interceptor.reset() && setPending([])
     window.addEventListener("keydown", keydown, { capture: true })
     window.addEventListener("message", message)
+    window.addEventListener("blur", blur)
     return () => {
       window.removeEventListener("keydown", keydown, { capture: true })
       window.removeEventListener("message", message)
+      window.removeEventListener("blur", blur)
     }
+  }, [interceptor])
+
+  const listen = useCallback((listener: KeyListener) => {
+    testers.current.add(listener)
+    return () => void testers.current.delete(listener)
   }, [])
 
-  const connection = state?.connection ?? { status: "connecting" as const }
+  const toggleTier = (tier: number) => {
+    if (!state) return
+    const { preferences } = state.config
+    const toggled = new Set(preferences.toggledTiers)
+    if (!toggled.delete(tier)) toggled.add(tier)
+    apply(api.savePreferences({ ...preferences, toggledTiers: [...toggled] }))
+  }
+
   return (
     <div className="flex h-full flex-col">
-      <header className="flex h-8 shrink-0 items-center gap-4 border-b border-line bg-panel px-3 text-xs">
+      <header className="flex h-9 shrink-0 items-center gap-3 border-b border-line bg-panel px-2 text-xs">
+        <IconButton
+          label={isHidden ? "Show the sidebar" : "Hide the sidebar"}
+          onPress={() => setIsHidden(!isHidden)}
+        >
+          {isHidden ? (
+            <PanelLeftOpen aria-hidden className="size-4" />
+          ) : (
+            <PanelLeftClose aria-hidden className="size-4" />
+          )}
+        </IconButton>
         <strong className="font-semibold">t3deck</strong>
-        <span className="flex min-w-0 items-center gap-2" role="status">
-          <span
-            aria-hidden
-            className={`size-2 shrink-0 rounded-full ${
-              { live: "bg-leaf", connecting: "bg-tier", error: "bg-alert" }[connection.status]
-            }`}
-          />
-          <span className="truncate text-muted">
-            {connection.status === "error"
-              ? connection.message
-              : connection.status === "connecting"
-                ? "Connecting to t3 serve"
-                : `${state?.server?.label ?? "t3 serve"} at ${state?.server?.url}`}
-          </span>
-        </span>
-        <span className="ml-auto flex items-center gap-1.5 text-muted">
+        <Status state={state} />
+        <Breadcrumb state={state} />
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 text-muted">
+          {pending.length > 0 && (
+            <span
+              data-testid="pending"
+              className="rounded-full bg-tier px-2 py-0.5 font-mono font-medium text-ground"
+            >
+              {pending.join(" ")} …
+            </span>
+          )}
           <Keyboard aria-hidden className="size-3.5" />
-          <span data-testid="captured">{captured ?? "Press M-1 or C-1"}</span>
+          <span data-testid="captured">{captured ?? "No shortcut yet"}</span>
         </span>
-        {authenticated === false && state?.canPair && (
-          <button
-            type="button"
-            disabled={pairing.busy}
-            onClick={() => void pair()}
-            className="flex items-center gap-1.5 rounded bg-tier px-2 py-0.5 font-medium text-ground hover:brightness-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-tier disabled:opacity-60"
-          >
-            <Link2 aria-hidden className="size-3.5" />
-            {pairing.busy ? "Pairing" : "Pair local t3 serve"}
-          </button>
-        )}
-        {pairing.error && (
-          <span role="alert" className="truncate text-alert" title={pairing.error}>
-            {pairing.error}
+        {failure && (
+          <span role="alert" className="max-w-80 truncate text-alert" title={failure}>
+            {failure}
           </span>
         )}
+        {authenticated === false && canPair && (
+          <ActionButton tone="primary" isDisabled={isPairing} onPress={() => void pair()}>
+            <Link2 aria-hidden className="size-3.5" />
+            {isPairing ? "Pairing" : "Pair local t3 serve"}
+          </ActionButton>
+        )}
+        <span className="flex shrink-0">
+          <IconButton label="Edit groups" isDisabled={!state} onPress={() => setDialog("tree")}>
+            <ListTree aria-hidden className="size-4" />
+          </IconButton>
+          <IconButton label="Settings" isDisabled={!state} onPress={() => setDialog("settings")}>
+            <Gear aria-hidden className="size-4" />
+          </IconButton>
+        </span>
       </header>
       <div className="flex min-h-0 flex-1">
-        <GroupColumn
-          groups={groups}
-          active={group?.id ?? ALL}
-          onSelect={(target) => setActiveGroup(target.id)}
-        />
-        <ThreadColumn
-          threads={threads}
-          isActive={(thread) =>
-            pathname !== null && state !== null && threadPath(state.server, thread) === pathname
-          }
-          onSelect={openThread}
-        />
+        {state && !isHidden && (
+          <Columns
+            state={state}
+            openThread={threadOf(state.server, pathname)}
+            onSelect={(tier, id) => apply(api.selectItem(tier, id))}
+            onOpen={(id) => {
+              openThread(id)
+              apply(api.selectItem(0, id))
+            }}
+            onMove={(threadId, groupId) => apply(api.moveThread(threadId, groupId))}
+            onToggleTier={toggleTier}
+          />
+        )}
         {state && (
           <iframe
             ref={frame}
@@ -238,6 +277,23 @@ export function App() {
           />
         )}
       </div>
+      {state && (
+        <>
+          <TreeEditor
+            isOpen={dialog === "tree"}
+            state={state}
+            onSaved={show}
+            onClose={() => setDialog(null)}
+          />
+          <Settings
+            isOpen={dialog === "settings"}
+            state={state}
+            listen={listen}
+            onSaved={show}
+            onClose={() => setDialog(null)}
+          />
+        </>
+      )}
     </div>
   )
 }

@@ -1,0 +1,221 @@
+fragment Group on Group {
+  id
+  title
+  kind
+  rule {
+    kind
+    value
+  }
+  threads
+  splits
+}
+
+# Trees have at most eight tiers.
+fragment Groups on Group {
+  ...Group
+  groups {
+    ...Group
+    groups {
+      ...Group
+      groups {
+        ...Group
+        groups {
+          ...Group
+          groups {
+            ...Group
+            groups {
+              ...Group
+              groups {
+                ...Group
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fragment Keybindings on Keybindings {
+  os
+  tiers
+  leaf
+  prefix
+  next
+  previous
+  parent
+  child
+}
+
+fragment State on DeckState {
+  revision
+  proxyOrigin
+  autoPair
+  canPair
+  connection {
+    status
+    message
+  }
+  server {
+    url
+    environmentId
+    label
+  }
+  projects {
+    id
+    title
+  }
+  columns {
+    tier
+    title
+    selected
+    groups {
+      id
+      title
+      generated
+      count
+    }
+  }
+  threads {
+    id
+    title
+    indicator
+    pinned
+    settled
+    groupId
+  }
+  focus
+  shortcuts {
+    digits
+    prefix
+    moves
+  }
+  config {
+    preferences {
+      showSettled
+      compactRails
+      toggledTiers
+      proxyPort
+    }
+    keybindings {
+      ...Keybindings
+    }
+    groups {
+      ...Groups
+    }
+  }
+}
+
+fragment Resolution on KeyResolution {
+  notation
+  action
+  ignored
+  stage {
+    awaiting
+    tier
+  }
+}
+
+query State {
+  state {
+    ...State
+  }
+}
+
+query Presets {
+  presets {
+    os
+    notes
+    keybindings {
+      ...Keybindings
+    }
+  }
+}
+
+query Templates {
+  templates {
+    id
+    title
+    description
+    groups {
+      ...Groups
+    }
+  }
+}
+
+query CheckKeybindings($keybindings: KeybindingsInput!) {
+  checkKeybindings(keybindings: $keybindings) {
+    problems
+    conflicts {
+      stroke
+      first
+      second
+    }
+  }
+}
+
+query CheckGroups($groups: [GroupInput!]!) {
+  checkGroups(groups: $groups)
+}
+
+query ResolveKey($stage: KeyStageInput!, $key: KeyInput!, $keybindings: KeybindingsInput) {
+  resolveKey(stage: $stage, key: $key, keybindings: $keybindings) {
+    ...Resolution
+  }
+}
+
+mutation PressKey($stage: KeyStageInput!, $key: KeyInput!, $openThread: String) {
+  pressKey(stage: $stage, key: $key, openThread: $openThread) {
+    resolution {
+      ...Resolution
+    }
+    openThread
+    state {
+      ...State
+    }
+  }
+}
+
+mutation SelectItem($tier: Int!, $id: String!) {
+  selectItem(tier: $tier, id: $id) {
+    ...State
+  }
+}
+
+mutation MoveThread($threadId: String!, $groupId: String) {
+  moveThread(threadId: $threadId, groupId: $groupId) {
+    ...State
+  }
+}
+
+mutation SaveGroups($groups: [GroupInput!]!) {
+  saveGroups(groups: $groups) {
+    __typename
+    ...State
+    ... on Rejection {
+      problems
+    }
+  }
+}
+
+mutation ApplyTemplate($template: Template!) {
+  applyTemplate(template: $template) {
+    ...State
+  }
+}
+
+mutation SaveKeybindings($keybindings: KeybindingsInput!) {
+  saveKeybindings(keybindings: $keybindings) {
+    __typename
+    ...State
+    ... on Rejection {
+      problems
+    }
+  }
+}
+
+mutation SavePreferences($preferences: PreferencesInput!) {
+  savePreferences(preferences: $preferences) {
+    ...State
+  }
+}

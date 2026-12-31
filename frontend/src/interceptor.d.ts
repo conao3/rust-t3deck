@@ -1,0 +1,42 @@
+export type KeyStage = { awaiting: "IDLE" | "TIER" | "SLOT"; tier: number }
+
+/** The `KeyInput` of the GraphQL API. */
+export type KeyInput = {
+  code: string
+  key: string
+  ctrl: boolean
+  alt: boolean
+  shift: boolean
+  meta: boolean
+  altGraph: boolean
+}
+
+export type InterceptorConfig = {
+  /** Modifiers that take a digit from 1 to 9 */
+  shortcuts: readonly string[]
+  prefix: string | null
+  columnNav: readonly string[]
+  /** Takes every key, for the key tester */
+  captureMode: boolean
+}
+
+type KeyEventLike = Pick<
+  KeyboardEvent,
+  | "code"
+  | "key"
+  | "ctrlKey"
+  | "altKey"
+  | "shiftKey"
+  | "metaKey"
+  | "repeat"
+  | "isComposing"
+  | "getModifierState"
+>
+
+export type Interceptor = {
+  configure(config: InterceptorConfig): void
+  reset(): boolean
+  handle(event: KeyEventLike): { stage: KeyStage; key: KeyInput } | { key?: undefined } | null
+}
+
+export function createInterceptor(): Interceptor

@@ -24,25 +24,25 @@
     }`;
   document.head.append(style);
 
-  const isShortcut = (event) =>
-    /^Digit[1-9]$/.test(event.code) &&
-    (event.ctrlKey || event.altKey) &&
-    !event.shiftKey &&
-    !event.metaKey &&
-    !event.getModifierState("AltGraph");
+  /* __T3DECK_INTERCEPTOR__ */
+  const interceptor = createInterceptor();
+  let configured = false;
 
   window.addEventListener(
     "keydown",
     (event) => {
-      if (!isShortcut(event)) return;
+      const taken = interceptor.handle(event);
+      if (!taken) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (event.repeat) return;
-      const { code, ctrlKey, altKey, shiftKey, metaKey } = event;
-      post({ type: "t3deck:shortcut", code, ctrlKey, altKey, shiftKey, metaKey });
+      if (taken.key) post({ type: "t3deck:key", stage: taken.stage, key: taken.key });
     },
     { capture: true },
   );
+  // Focus can also move into a preview inside T3 Code, whose keys never arrive here.
+  window.addEventListener("blur", () => {
+    if (interceptor.reset()) post({ type: "t3deck:prefix-cancel" });
+  });
 
   let checking = false;
   const checkSession = async () => {
@@ -98,10 +98,21 @@
 
   window.addEventListener("message", (event) => {
     if (event.source !== window.parent || event.origin !== deckOrigin) return;
-    const { type, path } = event.data ?? {};
+    const { type, path, shortcuts, prefix, columnNav, captureMode } = event.data ?? {};
     if (type === "t3deck:navigate" && typeof path === "string") navigate(path);
+    if (type === "t3deck:config") {
+      configured = true;
+      interceptor.configure({ shortcuts, prefix, columnNav, captureMode });
+    }
   });
 
+  // The deck answers with the shortcuts. It can load later than this page, so the question repeats.
+  const ready = () => {
+    if (configured) return;
+    post({ type: "t3deck:ready" });
+    setTimeout(ready, 500);
+  };
+  ready();
   report();
   void checkSession();
 })();

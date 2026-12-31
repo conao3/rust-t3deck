@@ -1,89 +1,236 @@
 import { describe, expect, test } from "vite-plus/test"
-import type { Thread } from "./deck.ts"
-import { buildGroups, threadPath } from "./groups.ts"
+import type { Group, Keybindings } from "./api.ts"
+import { threadOf, threadPath } from "./deck.ts"
+import { addGroup, hint, newGroup, placed, removeGroup, shiftGroup, updateGroup } from "./groups.ts"
+import { createInterceptor } from "./interceptor.js"
+import vectors from "./key-vectors.json"
 import { parseBridgeMessage } from "./protocol.ts"
-import { matchShortcut, shortcutLabel, type KeyInput } from "./shortcuts.ts"
 
-const key = (code: string, modifiers: Partial<KeyInput> = {}): KeyInput => ({
+type Fields = { altGraph?: boolean; repeat?: boolean; isComposing?: boolean }
+
+/** A key event with modifiers in Emacs notation. */
+const event = (code: string, key: string, modifiers = "", fields: Fields = {}) => ({
   code,
-  ctrlKey: false,
-  altKey: false,
-  shiftKey: false,
-  metaKey: false,
-  ...modifiers,
+  key,
+  ctrlKey: modifiers.includes("C-"),
+  altKey: modifiers.includes("M-"),
+  shiftKey: modifiers.includes("S-"),
+  metaKey: modifiers.includes("s-"),
+  repeat: fields.repeat ?? false,
+  isComposing: fields.isComposing ?? false,
+  getModifierState: (name: string) => name === "AltGraph" && fields.altGraph === true,
 })
 
-const thread = (id: string, projectId: string): Thread => ({
+const intercept = (captureMode = false) => {
+  const interceptor = createInterceptor()
+  const config = { shortcuts: ["M-", "C-"], prefix: "C-x", columnNav: ["C-M-n"], captureMode }
+  interceptor.configure(config)
+  return { interceptor, config }
+}
+
+type Shortcuts = (typeof vectors.keymaps)[number]["shortcuts"]
+
+const configOf = ({ digits, prefix, moves }: Shortcuts) => ({
+  shortcuts: digits,
+  prefix,
+  columnNav: moves,
+})
+
+/** Brings a new interceptor to a stage of the vectors. */
+const reach = (stage: number, shortcuts: Shortcuts) => {
+  const interceptor = createInterceptor()
+  const { digits, prefix, moves } = shortcuts
+  interceptor.configure({ shortcuts: digits, prefix, columnNav: moves, captureMode: false })
+  if (stage > 0) {
+    const chord = prefix ?? ""
+    expect(interceptor.handle(event("", chord.at(-1) ?? "", chord))).not.toBeNull()
+  }
+  if (stage > 1) interceptor.handle(event("Digit4", "4"))
+  return interceptor
+}
+
+describe("interceptor", () => {
+  const stageLetter = { IDLE: () => "i", TIER: () => "t", SLOT: (tier: number) => String(tier) }
+
+  test("takes the same keys as the Lean core", () => {
+    const names = ["C-", "M-", "S-", "s-"]
+    let count = 0
+    for (const { shortcuts, outcomes } of vectors.keymaps) {
+      outcomes.forEach((keys, stage) => {
+        keys.forEach((expected, index) => {
+          const [code = "", key = ""] = vectors.keys[index] ?? []
+          const actual = Array.from(expected, (_, bits) => {
+            const interceptor = reach(stage, shortcuts)
+            const modifiers = names.filter((__, bit) => bits & (1 << bit)).join("")
+            const taken = interceptor.handle(
+              event(code, key, modifiers, { altGraph: (bits & 16) !== 0 }),
+            )
+            if (!taken) return "-"
+            // The next key reports the stage that this one left.
+            interceptor.configure({ ...configOf(shortcuts), captureMode: false })
+            const after = interceptor.handle(event("Escape", "Escape"))
+            const { awaiting, tier } = after?.key
+              ? after.stage
+              : { awaiting: "IDLE" as const, tier: 0 }
+            count += 1
+            return stageLetter[awaiting](tier)
+          })
+          expect(actual.join(""), `${stage} ${code} ${key}`).toBe(expected)
+        })
+      })
+    }
+    expect(count).toBeGreaterThan(1000)
+  })
+
+  test("sends the event with the stage before it", () => {
+    const { interceptor } = intercept()
+    const fields = { ctrl: true, alt: false, shift: false, meta: false, altGraph: false }
+    expect(interceptor.handle(event("KeyX", "x", "C-"))).toEqual({
+      stage: { awaiting: "IDLE", tier: 0 },
+      key: { code: "KeyX", key: "x", ...fields },
+    })
+    expect(interceptor.handle(event("Digit2", "2"))).toMatchObject({ stage: { awaiting: "TIER" } })
+    expect(interceptor.handle(event("Digit3", "3"))).toMatchObject({
+      stage: { awaiting: "SLOT", tier: 2 },
+    })
+    expect(interceptor.handle(event("Digit3", "3"))).toBeNull()
+  })
+
+  test("swallows held keys, but repeats movements", () => {
+    const { interceptor } = intercept()
+    const held = { repeat: true }
+    expect(interceptor.handle(event("Digit1", "1", "M-", held))).toEqual({})
+    expect(interceptor.handle(event("KeyN", "n", "C-M-", held))).toHaveProperty("key")
+    interceptor.handle(event("KeyX", "x", "C-"))
+    expect(interceptor.handle(event("KeyX", "x", "C-", held))).toEqual({})
+    expect(interceptor.reset()).toBe(true)
+    expect(interceptor.reset()).toBe(false)
+  })
+
+  test("keeps a sequence when the same settings arrive again", () => {
+    const { interceptor, config } = intercept()
+    interceptor.handle(event("KeyX", "x", "C-"))
+    interceptor.configure({ ...config })
+    expect(interceptor.reset()).toBe(true)
+    interceptor.handle(event("KeyX", "x", "C-"))
+    interceptor.configure({ ...config, prefix: "C-c" })
+    expect(interceptor.reset()).toBe(false)
+  })
+
+  test("takes nothing before the settings, during input methods, and everything for the tester", () => {
+    expect(createInterceptor().handle(event("Digit1", "1", "M-"))).toBeNull()
+    const composing = event("Digit1", "1", "M-", { isComposing: true })
+    expect(intercept().interceptor.handle(composing)).toBeNull()
+    expect(intercept(true).interceptor.handle(event("KeyQ", "q"))).toHaveProperty("key.key", "q")
+  })
+})
+
+const group = (id: string, groups: Group[] = []): Group => ({
   id,
-  projectId,
-  title: id,
-  indicator: "idle",
-  pinned: false,
+  title: id.toUpperCase(),
+  kind: "MANUAL",
+  rule: null,
+  threads: [],
+  splits: [],
+  groups,
 })
 
-describe("matchShortcut", () => {
-  test.each([
-    [key("Digit1", { altKey: true }), "M-1"],
-    [key("Digit9", { ctrlKey: true }), "C-9"],
-    [key("Digit3", { ctrlKey: true, altKey: true }), "C-M-3"],
-  ])("reads %o as %s", (input, label) => {
-    const shortcut = matchShortcut(input)
-    expect(shortcut && shortcutLabel(shortcut)).toBe(label)
-  })
+const outline = (groups: Group[]): string =>
+  groups.map(({ id, groups: below }) => id + (below?.length ? `(${outline(below)})` : "")).join(" ")
 
-  test.each([
-    key("Digit1"),
-    key("Digit0", { ctrlKey: true }),
-    key("Numpad1", { ctrlKey: true }),
-    key("KeyB", { ctrlKey: true }),
-    key("Digit1", { ctrlKey: true, shiftKey: true }),
-    key("Digit1", { altKey: true, metaKey: true }),
-  ])("ignores %o", (input) => {
-    expect(matchShortcut(input)).toBeNull()
-  })
-})
+describe("tree editing", () => {
+  const tree = [group("a", [group("b", [group("c")]), group("d")]), group("e")]
 
-describe("buildGroups", () => {
-  test("puts every thread in the first group and splits the rest by project", () => {
-    const threads = [thread("a", "p"), thread("b", "q"), thread("c", "p")]
-    const groups = buildGroups(
-      [
-        { id: "p", title: "P" },
-        { id: "q", title: "Q" },
-      ],
-      threads,
-    )
-    expect(groups.map((group) => [group.title, group.threads.map(({ id }) => id)])).toEqual([
-      ["All", ["a", "b", "c"]],
-      ["P", ["a", "c"]],
-      ["Q", ["b"]],
+  test("lists groups with their tiers", () => {
+    expect(placed(tree).map(({ depth, titles }) => [depth, titles.join("/")])).toEqual([
+      [1, "A"],
+      [2, "A/B"],
+      [3, "A/B/C"],
+      [2, "A/D"],
+      [1, "E"],
     ])
   })
+
+  test("changes one group at any depth", () => {
+    expect(outline(addGroup(tree, "c", group("x")))).toBe("a(b(c(x)) d) e")
+    expect(outline(addGroup(tree, null, group("x")))).toBe("a(b(c) d) e x")
+    expect(outline(removeGroup(tree, "b"))).toBe("a(d) e")
+    expect(outline(shiftGroup(tree, "d", -1))).toBe("a(d b(c)) e")
+    expect(outline(shiftGroup(tree, "e", 1))).toBe("a(b(c) d) e")
+    expect(placed(updateGroup(tree, "c", { title: "New" }))[2]?.group.title).toBe("New")
+    expect(outline(tree)).toBe("a(b(c) d) e")
+  })
+
+  test("new groups have their own ids", () => {
+    expect(newGroup().id).toMatch(/^[0-9a-f]{12}$/)
+    expect(newGroup().id).not.toBe(newGroup().id)
+  })
 })
 
-describe("threadPath", () => {
-  test("encodes both ids and needs an environment", () => {
-    const server = { url: "", version: null, environmentId: "env", label: null }
-    expect(threadPath(server, thread("a/b", "p"))).toBe("/env/a%2Fb")
-    expect(threadPath({ ...server, environmentId: null }, thread("a", "p"))).toBeNull()
-    expect(threadPath(null, thread("a", "p"))).toBeNull()
+describe("hint", () => {
+  const keybindings: Keybindings = {
+    os: "LINUX",
+    tiers: ["M-", ""],
+    leaf: "C-",
+    prefix: "C-x",
+    next: "",
+    previous: "",
+    parent: "",
+    child: "",
+  }
+
+  test("prefers modifiers over the prefix", () => {
+    expect([1, 2, 7, 0].map((tier) => hint(keybindings, tier))).toEqual([
+      "M-",
+      "C-x 2",
+      "C-x 7",
+      "C-",
+    ])
+    expect(hint({ ...keybindings, prefix: "" }, 2)).toBeNull()
   })
+})
+
+describe("thread routes", () => {
+  const server = { url: "", environmentId: "env", label: null }
+
+  test("are built and read back", () => {
+    expect(threadPath(server, "a/b")).toBe("/env/a%2Fb")
+    expect(threadOf(server, "/env/a%2Fb")).toBe("a/b")
+    expect(threadPath({ ...server, environmentId: null }, "a")).toBeNull()
+  })
+
+  test.each([null, "/", "/pair", "/other/a", "/env/a/b", "/env/%"])(
+    "%s shows no thread",
+    (path) => {
+      expect(threadOf(server, path)).toBeNull()
+    },
+  )
 })
 
 describe("parseBridgeMessage", () => {
-  test("accepts the messages of the bridge", () => {
-    const shortcut = { type: "t3deck:shortcut", ...key("Digit1", { ctrlKey: true }) }
-    expect(parseBridgeMessage(shortcut)).toEqual(shortcut)
-    expect(parseBridgeMessage({ type: "t3deck:location", pathname: "/a" })).toEqual({
-      type: "t3deck:location",
-      pathname: "/a",
-    })
+  const key = { code: "KeyX", key: "x", ctrl: true, alt: false, shift: false, meta: false }
+  const stage = { awaiting: "SLOT", tier: 3 }
+
+  test.each([
+    { type: "t3deck:ready" },
+    { type: "t3deck:prefix-cancel" },
+    { type: "t3deck:key", stage, key: { ...key, altGraph: false } },
+    { type: "t3deck:location", pathname: "/a" },
+    { type: "t3deck:session", authenticated: false },
+  ])("accepts $type", (message) => {
+    expect(parseBridgeMessage(message)).toEqual(message)
   })
 
-  test.each([null, "x", {}, { type: "other" }, { type: "t3deck:location" }])(
-    "rejects %o",
-    (data) => {
-      expect(parseBridgeMessage(data)).toBeNull()
-    },
-  )
+  test.each([
+    null,
+    "x",
+    {},
+    { type: "other" },
+    { type: "t3deck:location" },
+    { type: "t3deck:key", key },
+    { type: "t3deck:key", stage: { awaiting: "SLOT", tier: 10 }, key },
+    { type: "t3deck:key", stage, key: { code: 1, key: "x" } },
+  ])("rejects %o", (data) => {
+    expect(parseBridgeMessage(data)).toBeNull()
+  })
 })

@@ -1,4 +1,5 @@
-//! Prepares the embedded frontend, so that the crate also builds before the frontend does.
+//! Checks the generated Lean code and prepares the embedded frontend, so that the crate also builds
+//! before the frontend does.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,9 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 fn main() {
+    leanfran_build::Builder::new()
+        .compile()
+        .expect("the generated Lean code");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=frontend/dist");
     let source =

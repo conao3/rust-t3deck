@@ -89,6 +89,7 @@
             projectRootFile = "flake.nix";
             programs.nixfmt.enable = true;
             programs.rustfmt.enable = true;
+            programs.shfmt.enable = true;
           };
           devShells.default = pkgs.mkShell {
             packages = [

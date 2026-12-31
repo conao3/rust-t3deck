@@ -41,7 +41,7 @@ let
       );
       inherit pnpm;
       fetcherVersion = 5;
-      hash = "sha256-BNZNETKqDrQGtD6BAZtfdlNLSuQEBx4znwWmy0DgJrY=";
+      hash = "sha256-Eu032y1hkvx9tbwT5Pd4WlTXu9QQ+4tAJ0KmxfzP1YA=";
     };
     nativeBuildInputs = [
       nodejs
@@ -76,6 +76,13 @@ let
         ../tauri.conf.json
         ../capabilities
         ../icons
+        ../leanfran.manifest.json
+        ../.leanfran/.gitignore
+        ../.leanfran/rust/cache
+        ../schema.graphql
+        ../frontend/src/api.graphql
+        ../frontend/src/interceptor.js
+        ../frontend/src/key-vectors.json
         ../src
         ../tests
       ]

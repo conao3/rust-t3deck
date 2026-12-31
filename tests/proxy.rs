@@ -86,8 +86,10 @@ async fn start() -> (String, Running) {
         server_url: Some(upstream.parse().unwrap()),
         base_dir: "/nonexistent".into(),
         port: 0,
-        proxy_port: 0,
+        proxy_port: Some(0),
         auto_pair: false,
+        config: "/nonexistent/config.toml".into(),
+        show_settled: None,
     })
     .await
     .unwrap();

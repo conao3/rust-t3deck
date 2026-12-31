@@ -1,9 +1,11 @@
 //! The server of the deck itself: the sidebar page, the live state and pairing.
 
+use crate::graph::DeckSchema;
 use crate::pair;
 use crate::proxy::has_host;
 use crate::stream::Feed;
-use axum::extract::{Request, State};
+use async_graphql_axum::{GraphQLRequest, GraphQLResponse};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, REFERRER_POLICY,
 };
@@ -26,8 +28,11 @@ struct Assets;
 
 pub struct Deck {
     pub feed: Arc<Feed>,
+    pub schema: DeckSchema,
     pub origin: String,
 }
+
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 impl Deck {
     pub fn router(self) -> Router {
@@ -35,8 +40,10 @@ impl Deck {
         Router::new()
             .route("/api/state", get(state))
             .route("/api/events", get(events))
+            .route("/api/graphql", post(graphql))
             .route("/api/pair-local", post(pair_local))
             .fallback(asset)
+            .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
             .layer(middleware::from_fn_with_state(deck.clone(), guard))
             .with_state(deck)
     }
@@ -85,6 +92,21 @@ async fn events(
 
 fn refuse(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"message": message.into()}))).into_response()
+}
+
+/// Browsers name the origin of every POST request, so a request without one comes from a program of
+/// the user. The embedded T3 Code has another origin and is refused with all other pages.
+async fn graphql(
+    State(deck): State<Arc<Deck>>,
+    headers: HeaderMap,
+    request: GraphQLRequest,
+) -> Response {
+    let origin = headers.get(ORIGIN).map(HeaderValue::as_bytes);
+    if origin.is_some_and(|origin| origin != deck.origin.as_bytes()) {
+        return refuse(StatusCode::FORBIDDEN, "only the deck page can use this API");
+    }
+    let answer = deck.schema.execute(request.into_inner()).await;
+    GraphQLResponse::from(answer).into_response()
 }
 
 /// Issues a pairing token, which gives full access to T3 Code. Only the deck page may ask, and only

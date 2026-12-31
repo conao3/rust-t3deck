@@ -1,0 +1,514 @@
+enum Awaiting {
+	IDLE
+	TIER
+	SLOT
+}
+
+type Config {
+	preferences: Preferences!
+	keybindings: Keybindings!
+	groups: [Group!]!
+}
+
+"""
+The connection to `t3 serve`.
+"""
+type Connection {
+	status: ConnectionStatus!
+	message: String
+}
+
+enum ConnectionStatus {
+	CONNECTING
+	LIVE
+	ERROR
+}
+
+type DeckState {
+	"""
+	Grows with every change, so that a page can drop an older state that arrives late
+	"""
+	revision: Int!
+	proxyOrigin: String!
+	autoPair: Boolean!
+	"""
+	Whether this machine can issue a pairing token
+	"""
+	canPair: Boolean!
+	connection: Connection!
+	server: Server
+	projects: [Project!]!
+	"""
+	The group columns, from tier 1
+	"""
+	columns: [GroupColumn!]!
+	"""
+	The thread column
+	"""
+	threads: [Thread!]!
+	"""
+	The active column, from 1. The thread column follows the last group column
+	"""
+	focus: Int!
+	shortcuts: Shortcuts!
+	"""
+	The settings in effect
+	"""
+	config: Config!
+}
+
+enum Dimension {
+	PROJECT
+	HOST
+	STATUS
+}
+
+"""
+A stored group with the groups below it.
+"""
+type Group {
+	id: String!
+	title: String!
+	kind: GroupKind!
+	rule: Rule
+	"""
+	Ids of the threads of a manual group
+	"""
+	threads: [String!]!
+	"""
+	Tiers of generated groups below this one, from the top
+	"""
+	splits: [Dimension!]!
+	groups: [Group!]!
+}
+
+type GroupColumn {
+	"""
+	Counts from 1
+	"""
+	tier: Int!
+	"""
+	The group that this column belongs to
+	"""
+	title: String
+	"""
+	The slot of the selected group, from 1
+	"""
+	selected: Int
+	groups: [GroupItem!]!
+}
+
+"""
+A stored group with the groups below it.
+"""
+input GroupInput {
+	id: String!
+	title: String!
+	kind: GroupKind!
+	rule: RuleInput
+	"""
+	Ids of the threads of a manual group
+	"""
+	threads: [String!]! = []
+	"""
+	Tiers of generated groups below this one, from the top
+	"""
+	splits: [Dimension!]! = []
+	groups: [GroupInput!]! = []
+}
+
+"""
+A group in a column.
+"""
+type GroupItem {
+	id: String!
+	title: String!
+	"""
+	Generated groups exist only while threads need them, and cannot be edited
+	"""
+	generated: Boolean!
+	"""
+	The number of threads
+	"""
+	count: Int!
+}
+
+enum GroupKind {
+	"""
+	Shows the threads that match a rule
+	"""
+	AUTO
+	"""
+	Shows the threads that the user put there
+	"""
+	MANUAL
+}
+
+enum Indicator {
+	"""
+	A question or an approval waits for the user.
+	"""
+	INPUT
+	WORKING
+	FAILED
+	"""
+	Finished since the user last opened the thread.
+	"""
+	DONE
+	IDLE
+}
+
+"""
+Two commands on one key.
+"""
+type KeyConflict {
+	stroke: String!
+	first: String!
+	second: String!
+}
+
+"""
+A `keydown` event.
+"""
+input KeyInput {
+	code: String!
+	key: String!
+	ctrl: Boolean!
+	alt: Boolean!
+	shift: Boolean!
+	meta: Boolean!
+	altGraph: Boolean!
+}
+
+"""
+What a key does.
+"""
+type KeyResolution {
+	"""
+	The key in Emacs notation
+	"""
+	notation: String!
+	"""
+	The action in words
+	"""
+	action: String!
+	"""
+	Whether T3 Code gets the key
+	"""
+	ignored: Boolean!
+	stage: KeyStage!
+}
+
+"""
+How far a prefix sequence is. `tier` counts from 1, and 0 stands for the thread column.
+"""
+type KeyStage {
+	awaiting: Awaiting!
+	tier: Int!
+}
+
+"""
+How far a prefix sequence is. `tier` counts from 1, and 0 stands for the thread column.
+"""
+input KeyStageInput {
+	awaiting: Awaiting!
+	tier: Int!
+}
+
+"""
+Keybindings in Emacs notation. An empty text leaves a command to the prefix chord, or unbound.
+"""
+type Keybindings {
+	"""
+	The preset that these bindings started from
+	"""
+	os: Os!
+	"""
+	Modifiers of the group columns, from tier 1
+	"""
+	tiers: [String!]!
+	"""
+	Modifiers of the thread column
+	"""
+	leaf: String!
+	prefix: String!
+	next: String!
+	previous: String!
+	parent: String!
+	child: String!
+}
+
+type KeybindingsCheck {
+	"""
+	Texts that are not valid notation
+	"""
+	problems: [String!]!
+	conflicts: [KeyConflict!]!
+}
+
+"""
+Keybindings in Emacs notation. An empty text leaves a command to the prefix chord, or unbound.
+"""
+input KeybindingsInput {
+	"""
+	The preset that these bindings started from
+	"""
+	os: Os!
+	"""
+	Modifiers of the group columns, from tier 1
+	"""
+	tiers: [String!]!
+	"""
+	Modifiers of the thread column
+	"""
+	leaf: String!
+	prefix: String!
+	next: String!
+	previous: String!
+	parent: String!
+	child: String!
+}
+
+type Mutation {
+	"""
+	Runs one key
+	"""
+	pressKey(		stage: KeyStageInput!,		key: KeyInput!,
+		"""
+		The thread that T3 Code shows
+		"""
+		openThread: String
+	): PressedKey!
+	"""
+	Selects a group, or makes the thread column active for a thread in it when the tier is 0
+	"""
+	selectItem(tier: Int!, id: String!): DeckState!
+	"""
+	Moves a thread to a manual group, or out of every manual group without one
+	"""
+	moveThread(threadId: String!, groupId: String): DeckState!
+	saveGroups(groups: [GroupInput!]!): SaveResult!
+	"""
+	Replaces the tree, with its manual assignments
+	"""
+	applyTemplate(template: Template!): DeckState!
+	saveKeybindings(keybindings: KeybindingsInput!): SaveResult!
+	savePreferences(preferences: PreferencesInput!): DeckState!
+}
+
+enum Os {
+	LINUX
+	MACOS
+	WINDOWS
+}
+
+type Preferences {
+	showSettled: Boolean!
+	"""
+	Shrink every group column except the last one
+	"""
+	compactRails: Boolean!
+	"""
+	Tiers whose width is the opposite of what `compactRails` asks for
+	"""
+	toggledTiers: [Int!]!
+	"""
+	The first choice for the port of the embedded T3 Code, used from the next start
+	"""
+	proxyPort: Int!
+}
+
+input PreferencesInput {
+	showSettled: Boolean!
+	"""
+	Shrink every group column except the last one
+	"""
+	compactRails: Boolean!
+	"""
+	Tiers whose width is the opposite of what `compactRails` asks for
+	"""
+	toggledTiers: [Int!]!
+	"""
+	The first choice for the port of the embedded T3 Code, used from the next start
+	"""
+	proxyPort: Int!
+}
+
+type Preset {
+	os: Os!
+	"""
+	Modifiers that this system keeps for itself
+	"""
+	notes: [String!]!
+	keybindings: Keybindings!
+}
+
+type PressedKey {
+	resolution: KeyResolution!
+	"""
+	The thread that the page opens
+	"""
+	openThread: String
+	state: DeckState!
+}
+
+type Project {
+	id: String!
+	title: String!
+}
+
+type Query {
+	state: DeckState!
+	"""
+	Keybindings to start from
+	"""
+	presets: [Preset!]!
+	"""
+	Trees to start from
+	"""
+	templates: [TemplateInfo!]!
+	checkKeybindings(keybindings: KeybindingsInput!): KeybindingsCheck!
+	"""
+	Why the groups cannot be stored
+	"""
+	checkGroups(groups: [GroupInput!]!): String
+	"""
+	What a key would do, without doing it. Invalid keybindings give nothing
+	"""
+	resolveKey(		stage: KeyStageInput!,		key: KeyInput!,
+		"""
+		Default: the stored ones
+		"""
+		keybindings: KeybindingsInput
+	): KeyResolution
+}
+
+"""
+Settings that were not stored.
+"""
+type Rejection {
+	problems: [String!]!
+}
+
+type Rule {
+	kind: RuleKind!
+	"""
+	The compared text. Rules without one ignore it
+	"""
+	value: String!
+}
+
+input RuleInput {
+	kind: RuleKind!
+	"""
+	The compared text. Rules without one ignore it
+	"""
+	value: String! = ""
+}
+
+enum RuleKind {
+	ALL
+	"""
+	Threads that no manual group lists
+	"""
+	UNASSIGNED
+	"""
+	A word after `#` in the title
+	"""
+	TAG
+	"""
+	A part of the title
+	"""
+	TITLE
+	"""
+	The title or the id of the project
+	"""
+	PROJECT
+	"""
+	The label of the T3 Code server
+	"""
+	HOST
+	"""
+	One of `input`, `working`, `failed`, `done` and `idle`
+	"""
+	STATUS
+	PINNED
+	SETTLED
+}
+
+union SaveResult = DeckState | Rejection
+
+"""
+The connected `t3 serve`.
+"""
+type Server {
+	url: String!
+	version: String
+	environmentId: String
+	label: String
+}
+
+"""
+The key events that the pages hand to the deck. Every other key stays with T3 Code.
+"""
+type Shortcuts {
+	"""
+	Modifiers that select a slot with a digit from 1 to 9
+	"""
+	digits: [String!]!
+	prefix: String
+	"""
+	Chords that move the active column or its selection
+	"""
+	moves: [String!]!
+}
+
+"""
+A tree to start from.
+"""
+enum Template {
+	"""
+	Two tiers: everything, projects, routines and threads by hand
+	"""
+	DEFAULT
+	"""
+	Three tiers: work areas, projects and status
+	"""
+	WORKSPACE
+	"""
+	Four tiers: areas, hosts, projects and status
+	"""
+	DEEP
+}
+
+type TemplateInfo {
+	id: Template!
+	title: String!
+	description: String!
+	groups: [Group!]!
+}
+
+type Thread {
+	id: String!
+	title: String!
+	indicator: Indicator!
+	pinned: Boolean!
+	settled: Boolean!
+	"""
+	The manual group that lists the thread
+	"""
+	groupId: String
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+schema {
+	query: Query
+	mutation: Mutation
+}

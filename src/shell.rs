@@ -1,20 +1,32 @@
 //! The projects and threads of the server, reduced to what the sidebar shows.
 
-use serde::{Deserialize, Serialize};
+use async_graphql::{Enum, SimpleObject};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use t3wire::resume::model::{self as resume, Action, Cursor, Frame};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, SimpleObject, Deserialize)]
 pub struct Project {
     pub id: String,
     pub title: String,
-    #[serde(default, rename(deserialize = "archivedAt"), skip_serializing)]
+    #[graphql(skip)]
+    #[serde(default, rename = "archivedAt")]
     archived_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[cfg(test)]
+impl Project {
+    pub fn new(id: &str, title: &str) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            archived_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 pub enum Indicator {
     /// A question or an approval waits for the user.
     Input,
@@ -70,9 +82,12 @@ impl Thread {
         self.lineage.relationship_to_parent.as_deref() != Some("subagent")
             && self.lineage.side_chat != Some(true)
             && self.lineage.workflow_step != Some(true)
-            && self.settled_override.as_deref() != Some("settled")
             && self.archived_at.is_none()
             && self.deleted_at.is_none()
+    }
+
+    fn is_settled(&self) -> bool {
+        self.settled_override.as_deref() == Some("settled")
     }
 
     fn indicator(&self) -> Indicator {
@@ -104,14 +119,14 @@ impl Thread {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadRow {
     pub id: String,
     pub project_id: String,
     pub title: String,
     pub indicator: Indicator,
     pub pinned: bool,
+    pub settled: bool,
 }
 
 /// The state of `orchestration.subscribeShell` on one connection.
@@ -223,8 +238,9 @@ impl Shell {
             .collect()
     }
 
-    pub fn threads(&self) -> Vec<ThreadRow> {
-        let mut threads: Vec<&Thread> = self.threads.values().filter(|t| t.is_listed()).collect();
+    pub fn threads(&self, show_settled: bool) -> Vec<ThreadRow> {
+        let shown = |thread: &&Thread| thread.is_listed() && (show_settled || !thread.is_settled());
+        let mut threads: Vec<&Thread> = self.threads.values().filter(shown).collect();
         threads.sort_by(|a, b| b.order().cmp(&a.order()).then_with(|| a.id.cmp(&b.id)));
         threads
             .into_iter()
@@ -234,6 +250,7 @@ impl Shell {
                 title: thread.title.clone(),
                 indicator: thread.indicator(),
                 pinned: thread.pinned_at.is_some(),
+                settled: thread.is_settled(),
             })
             .collect()
     }
@@ -264,7 +281,7 @@ mod tests {
     }
 
     fn ids(shell: &Shell) -> Vec<String> {
-        shell.threads().into_iter().map(|row| row.id).collect()
+        shell.threads(false).into_iter().map(|row| row.id).collect()
     }
 
     #[test]
@@ -284,6 +301,8 @@ mod tests {
         ));
         assert_eq!(ids(&shell), ["pinned", "new", "old"]);
         assert_eq!(shell.projects()[0].title, "Project");
+        let settled = &shell.threads(true)[1];
+        assert_eq!((settled.id.as_str(), settled.settled), ("settled", true));
     }
 
     #[test]

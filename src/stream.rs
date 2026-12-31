@@ -1,10 +1,20 @@
 //! Follows the thread list of the server and publishes it to the deck.
 
-use crate::shell::{Project, Shell, ThreadRow};
+use crate::config::Config;
+use crate::graph::{
+    Connection as Link, ConnectionStatus, DeckSchema, DeckState, PressedKey, Thread, state_text,
+};
+use crate::keys::model::{Action, Direction, Target};
+use crate::keys::{KeyInput, KeyStage, Keybindings, press};
+use crate::shell::Shell;
+use crate::tree::model::{Cursor, Move};
+use crate::tree::{self, assignments};
 use crate::upstream::{Upstream, origin_text};
-use serde::{Deserialize, Serialize};
+use async_graphql::SimpleObject;
+use serde::Deserialize;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use t3wire::auth::{Access, explicit_token};
 use t3wire::client::{Client, Connection};
@@ -19,8 +29,8 @@ const LAST_BACKOFF: Duration = Duration::from_secs(15);
 /// Busy servers send many updates per second, and each publication carries the whole list.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// The connected `t3 serve`.
+#[derive(Debug, Clone, Default, SimpleObject)]
 pub struct Server {
     pub url: String,
     pub version: Option<String>,
@@ -28,96 +38,294 @@ pub struct Server {
     pub label: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
-pub enum Link {
-    #[default]
-    Connecting,
-    Live,
-    Error {
-        message: String,
-    },
+impl Server {
+    /// What host rules compare and host groups are named after.
+    fn host(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.url)
+    }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct View<'a> {
-    proxy_origin: &'a str,
-    auto_pair: bool,
-    can_pair: bool,
-    connection: &'a Link,
-    server: &'a Option<Server>,
-    projects: Vec<Project>,
-    threads: Vec<ThreadRow>,
+fn link(status: ConnectionStatus, message: Option<String>) -> Link {
+    Link { status, message }
 }
 
-#[derive(Default)]
 struct State {
     link: Link,
     server: Option<Server>,
     shell: Shell,
+    config: Config,
+    /// `--show-settled` or `--no-show-settled`, until the user changes the setting
+    show_settled: Option<bool>,
+    cursor: Cursor,
+    revision: u64,
 }
 
-/// The published state, as the JSON text that the deck receives.
+impl State {
+    fn shows_settled(&self) -> bool {
+        self.show_settled
+            .unwrap_or(self.config.preferences.show_settled)
+    }
+
+    /// The settings in effect.
+    fn config(&self) -> Config {
+        let mut config = self.config.clone();
+        config.preferences.show_settled = self.shows_settled();
+        config
+    }
+
+    fn tree(&self) -> tree::model::Tree {
+        tree::tree(
+            &self.config.groups,
+            &self.shell.projects(),
+            &self.shell.threads(self.shows_settled()),
+            self.server.as_ref().map_or("", Server::host),
+        )
+    }
+
+    /// Moves the cursor and returns the thread to open.
+    fn navigate(&mut self, current: Option<String>, step: Move) -> Option<String> {
+        let cursor = self.cursor.clone();
+        let (cursor, open) = tree::model::navigate(self.tree(), cursor, current, step);
+        self.cursor = cursor;
+        self.revision += 1;
+        open
+    }
+}
+
+/// Why settings were not stored.
+#[derive(Debug)]
+pub enum EditError {
+    Rejected(Vec<String>),
+    File(std::io::Error),
+}
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(problems) => f.write_str(&problems.join(" ")),
+            Self::File(error) => write!(f, "cannot write the settings: {error}"),
+        }
+    }
+}
+
+/// The settings that a [`Feed`] starts with and where it stores them.
+pub struct Settings {
+    pub config: Config,
+    pub path: PathBuf,
+    pub show_settled: Option<bool>,
+}
+
+/// The state of the deck: the threads of the server, the settings and the selection.
 pub struct Feed {
     pub proxy_origin: String,
     pub auto_pair: bool,
     pub upstream: Arc<Upstream>,
+    config_path: PathBuf,
     state: Mutex<State>,
     changed: Notify,
+    /// A change by the user, which is published at once
+    urgent: Notify,
+    show_settled: watch::Sender<bool>,
     text: watch::Sender<Arc<str>>,
 }
 
 impl Feed {
-    pub fn new(upstream: Arc<Upstream>, proxy_origin: String, auto_pair: bool) -> Self {
-        let feed = Self {
+    pub fn new(
+        upstream: Arc<Upstream>,
+        proxy_origin: String,
+        auto_pair: bool,
+        settings: Settings,
+    ) -> Self {
+        let state = State {
+            link: link(ConnectionStatus::Connecting, None),
+            server: None,
+            shell: Shell::default(),
+            config: settings.config,
+            show_settled: settings.show_settled,
+            cursor: tree::top(),
+            revision: 0,
+        };
+        Self {
             proxy_origin,
             auto_pair,
             upstream,
-            state: Mutex::default(),
+            config_path: settings.path,
+            show_settled: watch::Sender::new(state.shows_settled()),
+            state: Mutex::new(state),
             changed: Notify::new(),
+            urgent: Notify::new(),
             text: watch::Sender::new("".into()),
-        };
-        feed.text.send_replace(feed.render());
-        feed
+        }
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Arc<str>> {
         self.text.subscribe()
     }
 
-    fn render(&self) -> Arc<str> {
-        let can_pair = self.upstream.local().is_some();
-        let state = self.state.lock().expect("the shell state");
-        serde_json::to_string(&View {
-            proxy_origin: &self.proxy_origin,
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("the deck state")
+    }
+
+    pub fn state(&self) -> DeckState {
+        self.render(&self.lock())
+    }
+
+    pub fn keybindings(&self) -> Keybindings {
+        self.lock().config.keybindings.clone()
+    }
+
+    fn render(&self, state: &State) -> DeckState {
+        let columns = tree::columns(state.tree(), &state.cursor);
+        let assigned = assignments(&state.config.groups);
+        let mut rows: std::collections::HashMap<String, _> = state
+            .shell
+            .threads(state.shows_settled())
+            .into_iter()
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        let threads = columns.threads.iter().filter_map(|id| {
+            let row = rows.remove(id)?;
+            Some(Thread {
+                group_id: assigned.get(row.id.as_str()).map(|id| id.to_string()),
+                id: row.id,
+                title: row.title,
+                indicator: row.indicator,
+                pinned: row.pinned,
+                settled: row.settled,
+            })
+        });
+        DeckState {
+            revision: state.revision,
+            proxy_origin: self.proxy_origin.clone(),
             auto_pair: self.auto_pair,
-            can_pair,
-            connection: &state.link,
-            server: &state.server,
+            can_pair: self.upstream.local().is_some(),
+            connection: state.link.clone(),
+            server: state.server.clone(),
             projects: state.shell.projects(),
-            threads: state.shell.threads(),
-        })
-        .expect("a JSON value")
-        .into()
+            threads: threads.collect(),
+            columns: columns.groups,
+            focus: columns.focus,
+            shortcuts: state.config.keybindings.shortcuts(),
+            config: state.config(),
+        }
     }
 
     fn update(&self, change: impl FnOnce(&mut State)) {
-        change(&mut self.state.lock().expect("the shell state"));
+        let mut state = self.lock();
+        change(&mut state);
+        state.revision += 1;
         self.changed.notify_one();
     }
 
-    /// Publishes changes, joined to at most one publication per interval.
-    pub async fn publish(&self) {
+    fn publish_now(&self) {
+        self.changed.notify_one();
+        self.urgent.notify_one();
+    }
+
+    /// Runs one key of the deck page or of T3 Code.
+    pub fn press(
+        &self,
+        stage: KeyStage,
+        input: &KeyInput,
+        current: Option<String>,
+    ) -> Result<PressedKey, Vec<String>> {
+        let mut state = self.lock();
+        let (action, resolution) = press(state.config.keybindings.keymap()?, stage, input);
+        let step = match action {
+            Action::Ignore | Action::Wait | Action::Cancel => None,
+            Action::Select { target, slot } => Some(match target {
+                Target::Group { tier } => Move::Group { tier, slot },
+                Target::Thread => Move::Thread { slot },
+            }),
+            Action::Move { direction } => Some(match direction {
+                Direction::Next => Move::Next,
+                Direction::Previous => Move::Previous,
+                Direction::Parent => Move::Parent,
+                Direction::Child => Move::Child,
+            }),
+        };
+        let open_thread = step.and_then(|step| {
+            self.publish_now();
+            state.navigate(current, step)
+        });
+        Ok(PressedKey {
+            resolution,
+            open_thread,
+            state: self.render(&state),
+        })
+    }
+
+    /// Selects a group by its id, which stays right when the list changed since the page drew it.
+    pub fn select(&self, tier: u32, id: &str) -> DeckState {
+        let mut state = self.lock();
+        let columns = tree::columns(state.tree(), &state.cursor);
+        let slot = |index: usize| (index as u64 + 1).into();
+        let step = if tier == 0 {
+            let found = columns.threads.iter().position(|thread| thread == id);
+            found.map(|index| Move::Thread { slot: slot(index) })
+        } else {
+            let column = columns.groups.get(tier as usize - 1);
+            let found =
+                column.and_then(|column| column.groups.iter().position(|group| group.id == id));
+            found.map(|index| Move::Group {
+                tier: u64::from(tier).into(),
+                slot: slot(index),
+            })
+        };
+        if let Some(step) = step {
+            state.navigate(None, step);
+            self.publish_now();
+        }
+        self.render(&state)
+    }
+
+    /// Changes the settings and stores them. A change that cannot be stored has no effect.
+    pub fn edit(
+        &self,
+        change: impl FnOnce(&mut Config) -> Result<(), Vec<String>>,
+    ) -> Result<DeckState, EditError> {
+        let mut state = self.lock();
+        let mut config = state.config();
+        change(&mut config).map_err(EditError::Rejected)?;
+        let config = config.validated().map_err(EditError::Rejected)?;
+        // A flag of this run is stored only when the user changes the setting.
+        let mut stored = config.clone();
+        let changed = config.preferences.show_settled != state.shows_settled();
+        if !changed {
+            stored.preferences.show_settled = state.config.preferences.show_settled;
+        }
+        stored.save(&self.config_path).map_err(EditError::File)?;
+        if changed {
+            state.show_settled = None;
+        }
+        state.config = stored;
+        state.revision += 1;
+        self.show_settled.send_if_modified(|shown| {
+            let next = state.shows_settled();
+            std::mem::replace(shown, next) != next
+        });
+        self.publish_now();
+        Ok(self.render(&state))
+    }
+
+    pub async fn publish_once(&self, schema: &DeckSchema) {
+        let next: Arc<str> = state_text(schema).await.into();
+        self.text.send_if_modified(|text| {
+            let differs = *text != next;
+            *text = next;
+            differs
+        });
+    }
+
+    /// Publishes changes. Those of the server are joined to at most one publication per interval.
+    pub async fn publish(&self, schema: DeckSchema) {
         loop {
             self.changed.notified().await;
-            tokio::time::sleep(PUBLISH_INTERVAL).await;
-            let next = self.render();
-            self.text.send_if_modified(|text| {
-                let differs = *text != next;
-                *text = next;
-                differs
-            });
+            tokio::select! {
+                () = tokio::time::sleep(PUBLISH_INTERVAL) => {}
+                () = self.urgent.notified() => {}
+            }
+            self.publish_once(&schema).await;
         }
     }
 
@@ -128,7 +336,10 @@ impl Feed {
             let error = match self.connect().await {
                 Ok(connection) => {
                     backoff = FIRST_BACKOFF;
-                    self.stream(connection).await
+                    match self.stream(connection).await {
+                        Ok(()) => continue,
+                        Err(error) => error,
+                    }
                 }
                 Err(error) => error,
             };
@@ -137,9 +348,7 @@ impl Feed {
                 backoff.as_millis()
             );
             self.update(|state| {
-                state.link = Link::Error {
-                    message: error.to_string(),
-                };
+                state.link = link(ConnectionStatus::Error, Some(error.to_string()));
             });
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(LAST_BACKOFF);
@@ -182,29 +391,30 @@ impl Feed {
         Ok(connection)
     }
 
-    /// Runs one subscription and returns why it ended.
-    async fn stream(&self, connection: Connection) -> Error {
+    /// Runs one subscription. It ends without an error when the settings ask for another one.
+    async fn stream(&self, connection: Connection) -> Result<(), Error> {
         let Connection {
             descriptor,
             mut socket,
             ..
         } = connection;
-        match self.receive(&mut socket, &descriptor.capabilities).await {
-            Ok(never) => match never {},
-            Err(failure) => failure.error,
-        }
+        self.receive(&mut socket, &descriptor.capabilities)
+            .await
+            .map_err(|failure| failure.error)
     }
 
     async fn receive(
         &self,
         socket: &mut Socket,
         capabilities: &t3wire::server::Capabilities,
-    ) -> Result<std::convert::Infallible, Failure> {
+    ) -> Result<(), Failure> {
         let mut payload = json!({"requestCompletionMarker": true});
         if capabilities.shell_thread_families {
             payload["omitIdleSubagents"] = true.into();
         }
-        if capabilities.shell_older_settled {
+        let mut show_settled = self.show_settled.subscribe();
+        let omits_settled = capabilities.shell_older_settled && !*show_settled.borrow_and_update();
+        if omits_settled {
             payload["omitOlderSettled"] = true.into();
         }
         socket
@@ -222,7 +432,7 @@ impl Feed {
                                 // The old list stays visible until the new connection has one.
                                 if let Some(shell) = shell.take() {
                                     state.shell = shell;
-                                    state.link = Link::Live;
+                                    state.link = link(ConnectionStatus::Live, None);
                                 }
                                 for item in items {
                                     state.shell.apply(item);
@@ -238,6 +448,11 @@ impl Feed {
                         }
                     }
                 },
+                Ok(()) = show_settled.changed() => {
+                    if omits_settled && *show_settled.borrow_and_update() {
+                        return Ok(());
+                    }
+                }
                 _ = ping.tick() => socket.ping().await?,
                 () = Socket::idle(traffic.clone()) => {
                     return Err(Failure::retry(Error::target(
@@ -261,4 +476,128 @@ async fn environment(origin: &Url) -> Option<Environment> {
     let url = origin.join("/.well-known/t3/environment").ok()?;
     let client = t3wire::server::http_client().ok()?;
     client.get(url).send().await.ok()?.json().await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::Awaiting;
+
+    fn feed(directory: &tempfile::TempDir) -> Feed {
+        let upstream = Arc::new(Upstream::new(None, "/nonexistent".into()));
+        let settings = Settings {
+            config: Config::default(),
+            path: directory.path().join("config.toml"),
+            show_settled: Some(true),
+        };
+        let feed = Feed::new(upstream, "http://127.0.0.1:1".into(), false, settings);
+        let thread = |id: &str, title: &str, minute: u32, settled: Option<&str>| {
+            json!({
+                "id": id, "projectId": "p", "title": title, "status": "completed",
+                "updatedAt": format!("2026-01-01T00:{minute:02}:00.000Z"), "settledOverride": settled,
+            })
+        };
+        feed.update(|state| {
+            state.shell.apply(json!({"kind": "snapshot", "snapshot": {
+                "snapshotSequence": 1,
+                "projects": [{"id": "p", "title": "Deck"}],
+                "threads": [
+                    thread("a", "Newest", 3, None),
+                    thread("b", "Nightly #routine", 2, None),
+                    thread("c", "Old", 1, Some("settled")),
+                ],
+            }}));
+        });
+        feed
+    }
+
+    fn ids(state: &DeckState) -> Vec<&str> {
+        state
+            .threads
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect()
+    }
+
+    fn digit(digit: u32, ctrl: bool, alt: bool) -> KeyInput {
+        KeyInput {
+            code: format!("Digit{digit}"),
+            ctrl,
+            alt,
+            ..KeyInput::default()
+        }
+    }
+
+    #[test]
+    fn keys_open_threads_of_the_selected_group() {
+        let directory = tempfile::tempdir().unwrap();
+        let feed = feed(&directory);
+        let press = |stage, input| feed.press(stage, &input, Some("a".into())).unwrap();
+        let opened = press(KeyStage::IDLE, digit(2, true, false));
+        assert_eq!(opened.open_thread.as_deref(), Some("b"));
+        assert_eq!(opened.state.focus, 2);
+        let next = KeyInput {
+            key: "n".into(),
+            ctrl: true,
+            alt: true,
+            ..KeyInput::default()
+        };
+        if crate::keys::Os::current() != crate::keys::Os::Windows {
+            assert_eq!(
+                press(KeyStage::IDLE, next).open_thread.as_deref(),
+                Some("b")
+            );
+        }
+        assert_eq!(
+            ids(&press(KeyStage::IDLE, digit(3, false, true)).state),
+            ["b"]
+        );
+        let slot = KeyStage {
+            awaiting: Awaiting::Slot,
+            tier: 1,
+        };
+        let projects = press(slot, digit(2, false, false)).state;
+        assert_eq!(projects.columns[1].groups[0].title, "Deck");
+        assert_eq!(projects.columns[1].title.as_deref(), Some("Projects"));
+        let state = feed.select(0, "c");
+        assert_eq!(state.focus, 3);
+    }
+
+    #[test]
+    fn a_flag_applies_to_one_run_until_the_user_changes_the_setting() {
+        let directory = tempfile::tempdir().unwrap();
+        let feed = feed(&directory);
+        let path = directory.path().join("config.toml");
+        assert_eq!(ids(&feed.state()), ["a", "b", "c"]);
+        let state = feed.edit(|config| {
+            config.move_thread("b", Some("focus".into()));
+            Ok(())
+        });
+        let state = state.unwrap();
+        assert!(state.config.preferences.show_settled);
+        assert_eq!(state.threads[1].group_id.as_deref(), Some("focus"));
+        assert!(!Config::load(&path).unwrap().preferences.show_settled);
+        let edited = feed.edit(|config| {
+            config.preferences.show_settled = false;
+            Ok(())
+        });
+        assert_eq!(ids(&edited.unwrap()), ["a", "b"]);
+        assert!(!*feed.show_settled.borrow());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_written_do_not_apply() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut feed = feed(&directory);
+        feed.config_path = "/dev/null/config.toml".into();
+        let before = feed.state();
+        let result = feed.edit(|config| {
+            config.groups.clear();
+            Ok(())
+        });
+        assert!(matches!(result, Err(EditError::File(_))));
+        let after = feed.state();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.config, before.config);
+    }
 }

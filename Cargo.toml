@@ -22,12 +22,16 @@ debug = "line-tables-only"
 debug = false
 
 [build-dependencies]
+leanfran-build = "=0.32.0"
 tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
+async-graphql = "7"
+async-graphql-axum = "7"
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+leanfran = { version = "=0.32.0", default-features = false }
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
@@ -35,7 +39,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 t3wire = "0.2.0"
 tauri = { version = "2", features = [], optional = true }
+tempfile = "3.27.0"
 tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+toml = "1.2.3"
 url = "2"

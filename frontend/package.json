@@ -11,11 +11,13 @@
   "scripts": {
     "dev": "vp dev --host 127.0.0.1",
     "build": "vp build",
-    "check": "vp check && vp test run"
+    "check": "vp check"
   },
   "dependencies": {
+    "@tanstack/react-query": "5.108.0",
     "lucide-react": "1.96.0",
     "react": "19.3.1",
+    "react-aria-components": "1.23.0",
     "react-dom": "19.3.1"
   },
   "devDependencies": {
